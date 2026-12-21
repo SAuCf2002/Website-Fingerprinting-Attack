@@ -6,7 +6,6 @@ import torch.nn as nn
 
 from util.checkpoint import (
     load_checkpoint_state_dict,
-    resolve_checkpoint,
     unwrap_state_dict,
 )
 
@@ -84,28 +83,3 @@ def test_unwrap_state_dict_rejects_malformed_inputs():
         unwrap_state_dict({"model": "not-a-state-dict"})
     with pytest.raises(ValueError):
         unwrap_state_dict({"weight": torch.zeros(2), "epoch": 5})
-
-
-def test_resolve_checkpoint_loads_wrapper_pretrained_model(tmp_path):
-    model = _make_sample_model()
-    expected = model.state_dict()
-    pretrained_path = tmp_path / "external" / "best.pt"
-    pretrained_path.parent.mkdir(parents=True)
-    torch.save({"model": expected, "epoch": 10}, pretrained_path)
-
-    setting_dir = tmp_path / "ckpts" / "exp_demo"
-    setting_dir.mkdir(parents=True)
-    (setting_dir / "test_results.txt").write_text("F1: 0.8800\n", encoding="utf-8")
-
-    state_dict, best_score, save_path = resolve_checkpoint(
-        tmp_path / "ckpts",
-        "exp_demo",
-        is_training=False,
-        pretrained_model=pretrained_path,
-        use_pretrained=False,
-        num_tabs=1,
-    )
-    assert best_score == pytest.approx(0.88)
-    assert save_path == str(setting_dir / "checkpoint.pth")
-    for key, ref in expected.items():
-        assert torch.equal(state_dict[key], ref)

@@ -45,3 +45,7 @@ _Avoid_: Fixed-length truncation, packet-count prefix
 **Key-Only Checkpoint Remapping**:
 Adapting a pre-trained model checkpoint to a refactored model implementation solely by renaming `state_dict` parameter keys, without modifying any tensor values or numerical semantics.
 _Avoid_: Weight conversion, fine-tuning adaptation
+
+**Run Workspace**:
+The isolated artifact location for a single training or evaluation iteration, holding its process log, best checkpoint, and evaluation reports.
+_Avoid_: Setting dir, checkpoint dir, output dir

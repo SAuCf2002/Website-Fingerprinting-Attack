@@ -1,8 +1,114 @@
-"""单标签混淆矩阵、多标签 Top-K 排序与 micro-PR 曲线评估指标库。"""
+"""统一评估语义模块：收口单/多标签指标计算、强类型 `EvalMetrics`、micro-PR 曲线与概率导出。"""
 from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+import os
+from types import MappingProxyType
 
 import numpy as np
 import torch
+
+
+def primary_metric_name(num_tabs: int) -> str:
+    """根据标签页数量返回用于早停与报告回读的核心指标名称（`F1` 或 `AP@K`）。
+
+    使用时机：
+        `EvalMetrics`、`RunWorkspace.read_best_metric()` 等需要统一单/多标签主指标命名时调用，
+        避免各模块重复编写 `if num_tabs > 1` 分支。
+
+    参数：
+        num_tabs (int): 标签页数量，必须 >= 1。
+
+    返回：
+        str: `num_tabs > 1` 返回 `'AP@{num_tabs}'`，否则返回 `'F1'`。
+    """
+    if num_tabs < 1:
+        raise ValueError(f"num_tabs must be >= 1, got {num_tabs}.")
+    return f"AP@{num_tabs}" if num_tabs > 1 else "F1"
+
+
+@dataclass(frozen=True)
+class EvalMetrics(Mapping[str, float]):
+    """不可变评估指标值对象：封装单/多标签指标字典、核心监控指标与标准文本格式化。
+
+    使用时机：
+        由 `get_metrics()` 构建并贯穿 `EvalResult`、`run_train_loop`、`RunSummary` 与
+        `Engine.run()/validate()/test()`。同时实现只读 `Mapping[str, float]` 协议，
+        调用方既可通过 `metrics.primary_score` / `metrics.format_lines()` 消费强类型语义，
+        也可直接按 `metrics['f1']`、`metrics['total_loss']` 等只读字典方式访问。
+    """
+
+    num_tabs: int
+    values: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        if self.num_tabs < 1:
+            raise ValueError(f"num_tabs must be >= 1, got {self.num_tabs}.")
+        # 复制并包装为只读视图，确保值对象在构造后彻底不可变
+        frozen_values = MappingProxyType({str(k): float(v) for k, v in self.values.items()})
+        object.__setattr__(self, "values", frozen_values)
+
+    @property
+    def is_multitab(self) -> bool:
+        """当前评估结果是否属于多标签页任务（`num_tabs > 1`）。"""
+        return self.num_tabs > 1
+
+    @property
+    def total_loss(self) -> float:
+        """当前评估集的样本加权平均损失。"""
+        return self.values["total_loss"]
+
+    @property
+    def primary_metric_name(self) -> str:
+        """当前任务的主监控指标显示名称（单标签 `'F1'`，多标签 `'AP@{num_tabs}'`）。"""
+        return primary_metric_name(self.num_tabs)
+
+    @property
+    def primary_score(self) -> float:
+        """当前任务的主监控指标数值（用于早停与最佳权重选择）。"""
+        key = "ap@num_tabs" if self.is_multitab else "f1"
+        return self.values[key]
+
+    def format_lines(self, decimals: int = 6) -> list[str]:
+        """将当前指标格式化为对齐的报告/终端展示文本行。
+
+        使用时机：
+            由 `RunWorkspace` 在终端打印（4 位小数）与落盘评估报告（6 位小数）时调用。
+
+        参数：
+            decimals (int): 保留小数位数，默认 6。
+
+        返回：
+            list[str]: 不含换行符的格式化指标行列表。
+        """
+        fmt = f".{decimals}f"
+        if self.is_multitab:
+            return [
+                f"P@{self.num_tabs}:      {self.values['p@num_tabs']:{fmt}}",
+                f"AP@{self.num_tabs}:     {self.values['ap@num_tabs']:{fmt}}",
+            ]
+        return [
+            f"Accuracy:  {self.values['accuracy']:{fmt}}",
+            f"Recall:    {self.values['recall']:{fmt}}",
+            f"Precision: {self.values['precision']:{fmt}}",
+            f"F1:        {self.values['f1']:{fmt}}",
+            f"TPR:       {self.values['tpr']:{fmt}}",
+            f"FPR:       {self.values['fpr']:{fmt}}",
+        ]
+
+    def as_dict(self) -> dict[str, float]:
+        """导出为普通可变 `dict[str, float]` 副本（用于序列化或纯字典接口）。"""
+        return dict(self.values)
+
+    def __getitem__(self, key: str) -> float:
+        return self.values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.values)
+
+    def __len__(self) -> int:
+        return len(self.values)
 
 
 def _to_numpy(arr) -> np.ndarray:
@@ -123,11 +229,11 @@ def get_metrics(
     total_loss: float,
     num_tabs: int = 1,
     num_classes: int | None = None,
-) -> dict[str, float]:
-    """统一评估入口：根据单标签或多标签任务自动分发计算对应指标。
+) -> EvalMetrics:
+    """统一评估入口：根据单标签或多标签任务自动分发计算指标并返回不可变 `EvalMetrics`。
 
     使用时机：
-        验证集（`vali()`）和测试集（`test()`）汇总整个数据集的 logits 与标签后调用。
+        验证循环与测试循环汇总整个数据集的 logits 与标签后调用。
 
     参数：
         outputs (torch.Tensor): 模型输出 logits，形状 `(N, C)`。
@@ -137,22 +243,71 @@ def get_metrics(
         num_classes (int | None): 可选总类别数；单标签模式下未传时自动使用 `outputs.shape[1]`。
 
     返回：
-        dict[str, float]: 单标签返回 `classification_metrics` 字典；
-            多标签返回 `{'total_loss', 'p@num_tabs', 'ap@num_tabs'}`。
+        EvalMetrics: 不可变指标值对象，封装主指标名/值、标准格式化及只读字典访问。
     """
+    if num_tabs < 1:
+        raise ValueError(f"num_tabs must be >= 1, got {num_tabs}.")
+
     if num_tabs > 1:
         max_k = max(5, num_tabs)
         results = metric_p_ap(outputs, labels, max_k=max_k)
-        return {
-            "total_loss": float(total_loss),
-            "p@num_tabs": results.get(f"p@{num_tabs}", 0.0),
-            "ap@num_tabs": results.get(f"ap@{num_tabs}", 0.0),
-        }
+        return EvalMetrics(
+            num_tabs=num_tabs,
+            values={
+                "total_loss": float(total_loss),
+                "p@num_tabs": results.get(f"p@{num_tabs}", 0.0),
+                "ap@num_tabs": results.get(f"ap@{num_tabs}", 0.0),
+            },
+        )
     resolved_classes = outputs.shape[1] if num_classes is None else num_classes
     probs = torch.nn.functional.softmax(outputs, dim=1)
     predictions = torch.argmax(probs, dim=1).cpu().numpy()
     labels_np = labels.flatten().cpu().numpy()
-    return classification_metrics(predictions, labels_np, total_loss, resolved_classes)
+    values = classification_metrics(predictions, labels_np, total_loss, resolved_classes)
+    return EvalMetrics(num_tabs=num_tabs, values=values)
+
+
+def dump_probs(
+    outputs: torch.Tensor,
+    labels: torch.Tensor,
+    num_tabs: int,
+    dump_path: str | os.PathLike[str],
+) -> None:
+    """将模型输出 logits 转为概率并与二值/one-hot 标签一同保存到 `.npz` 文件。
+
+    使用时机：
+        测试阶段（`Engine.test()`）结束后，当需要持久化原始概率分布供后续 PR 曲线绘制、
+        PR-AUC 汇总表或置信度阈值分析脚本复用时调用。
+
+    参数：
+        outputs (torch.Tensor): 模型输出的原始 logits，形状 `(N, num_classes)`。
+        labels (torch.Tensor): 真实标签；单标签为 `(N,)` 或 `(N, 1)` 类别索引，
+            多标签为 `(N, num_classes)` 二值矩阵。
+        num_tabs (int): 标签页数量；`> 1` 使用 `sigmoid` 保留多标签矩阵，`= 1` 使用 `softmax` 并将标签转为 one-hot。
+        dump_path (str | os.PathLike[str]): 目标 `.npz` 文件保存路径（父目录不存在时会自动创建）。
+
+    返回：
+        None: 无返回值；在 `dump_path` 写入包含 `probs` (`float32`) 和 `labels` (`int64`) 两个键的 `.npz` 文件。
+    """
+    if num_tabs > 1:
+        probs = torch.sigmoid(outputs)
+        labels_arr = labels
+    else:
+        probs = torch.nn.functional.softmax(outputs, dim=1)
+        num_classes = outputs.shape[1]
+        # 单标签统一转为 one-hot，保证单/多标签导出的 .npz 格式完全一致，方便下游脚本统一读取
+        labels_flat = labels.flatten().long()
+        labels_arr = torch.nn.functional.one_hot(labels_flat, num_classes=num_classes)
+
+    probs_np = probs.detach().cpu().numpy().astype(np.float32)
+    labels_np = labels_arr.detach().cpu().numpy().astype(np.int64)
+
+    path = os.fspath(dump_path)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    np.savez(path, probs=probs_np, labels=labels_np)
+    print(f"[DumpProbs] Saved probabilities to {path}")
 
 
 def micro_pr_curve(probs, labels) -> tuple[np.ndarray, np.ndarray]:

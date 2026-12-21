@@ -9,8 +9,6 @@ from typing import Any
 
 import torch
 
-from util.report import parse_best_metric
-
 
 def unwrap_state_dict(checkpoint: Any) -> OrderedDict[str, torch.Tensor]:
     """将已反序列化的 checkpoint 对象解包为纯净的 `OrderedDict[str, Tensor]`。
@@ -83,56 +81,3 @@ def load_checkpoint_state_dict(
         raw = torch.load(path, map_location=map_location, weights_only=False)
 
     return unwrap_state_dict(raw)
-
-
-def resolve_checkpoint(
-    checkpoint_root: str | os.PathLike[str],
-    setting: str,
-    *,
-    is_training: bool,
-    pretrained_model: str | os.PathLike[str] | None = None,
-    use_pretrained: bool = False,
-    num_tabs: int = 1,
-    map_location: str | torch.device = "cpu",
-) -> tuple[OrderedDict[str, torch.Tensor] | None, float | None, str]:
-    """根据运行模式解析本次实验的权重保存路径，并按需加载已有权重与历史最佳分数。
-
-    使用时机：
-        实验启动入口（`run.py`）在构建模型后、开始训练或测试前调用。
-        - 若指定了 `pretrained_model`：加载该外部权重，但保存路径仍指向当前 `setting` 目录；
-        - 若为测试模式（`not is_training`）或开启续训且本地权重存在：加载当前 `setting` 下的权重；
-        - 若为全新训练：不加载权重，仅创建目录并返回保存路径。
-
-    参数：
-        checkpoint_root (str | os.PathLike[str]): 权重根目录路径（来自 `util.paths.resolve_checkpoint_root`）。
-        setting (str): 由 `get_setting` 生成的当前实验唯一目录名。
-        is_training (bool): 当前是否为训练模式；False 表示纯评估/测试模式。
-        pretrained_model (str | os.PathLike[str] | None): 可选的外部预训练权重文件路径。
-        use_pretrained (bool): 训练模式下是否尝试从当前 `setting` 目录续训，默认 False。
-        num_tabs (int): 标签页数量，用于经 `util.report.parse_best_metric` 解析历史 `test_results.txt`。
-        map_location (str | torch.device): 加载权重时的设备映射，默认 `"cpu"`。
-
-    返回：
-        tuple[OrderedDict[str, torch.Tensor] | None, float | None, str]:
-            三元组 `(state_dict, pretrained_best_score, checkpoint_path)`：
-            - `state_dict`: 加载并解包后的权重字典；全新训练时为 None；
-            - `pretrained_best_score`: 历史最佳指标（供早停参考）；无记录或全新训练时为 None；
-            - `checkpoint_path`: 本次实验用于保存最佳权重的目标 `.pth` 路径。
-    """
-    root = os.fspath(checkpoint_root)
-    checkpoint_path = os.path.join(root, setting, "checkpoint.pth")
-    os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
-
-    if pretrained_model:
-        load_path = os.fspath(pretrained_model)
-    elif not is_training or (use_pretrained and os.path.exists(checkpoint_path)):
-        load_path = checkpoint_path
-    else:
-        return None, None, checkpoint_path
-
-    print(f"[Model] Loading checkpoint: {load_path}")
-    state_dict = load_checkpoint_state_dict(load_path, map_location=map_location)
-
-    results_file = os.path.join(root, setting, "test_results.txt")
-    pretrained_best_score = parse_best_metric(results_file, num_tabs)
-    return state_dict, pretrained_best_score, checkpoint_path

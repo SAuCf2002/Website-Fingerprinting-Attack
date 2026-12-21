@@ -11,4 +11,5 @@ We adopt the legacy single-entry framework (`run.py`, `exp/`, `data_provider/`, 
 
 - For the 6 core models (`CountMambaCNN`, `CountMamba`, `DF`, `RF`, `Holmes`, `STMWF`), `experiments/` remains the authoritative source of network architecture and tensor semantics so existing checkpoints remain compatible via key-only remapping.
 - Batch training entrypoints live in `run_configs/` as one flat `.py` script per model calling root `run.py`, while model-agnostic plotting, metric aggregation, and checkpoint remapping tools live in `scripts/`.
+- The unified training/evaluation engine package is named `engine/` (replacing the legacy multi-task `exp/` directory name), exposing a single deep `Engine` seam while organizing config, hooks, train loop, and eval loop internally.
 - One-off verification scripts are not kept in `tests/`; only long-lived reusable tests remain in the repository.
