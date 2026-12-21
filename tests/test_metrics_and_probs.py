@@ -14,7 +14,6 @@ from util.get_metrics import (
     metric_accuracy,
     metric_f1,
     metric_fpr,
-    metric_p_ap,
     metric_precision,
     metric_recall,
     metric_tpr,

@@ -9,6 +9,7 @@ from util.get_optimizer import get_optimizer
 from util.get_setting import get_setting
 from util.learning_rate import EarlyStopping, LearningRateScheduler
 from util.loss import ClassificationLoss
+from util.output_redirection import TeeOutput, output_redirection, restore_output
 from util.str2bool import str2bool
 
 
@@ -97,7 +98,7 @@ def test_get_optimizer_weight_decay_exclusions_and_generic_model_support():
     } == no_decay_ids
 
 
-def test_early_stopping_and_lr_scheduler(tmp_path):
+def test_early_stopping_tracks_improvement_and_patience(tmp_path):
     model = nn.Linear(4, 2)
     ckpt = tmp_path / "checkpoint.pth"
     es = EarlyStopping(patience=2, delta=0.0, metric_name="F1")
@@ -118,13 +119,17 @@ def test_early_stopping_and_lr_scheduler(tmp_path):
     es(0.55, model, str(ckpt))
     assert es.early_stop
 
+
+def test_lr_scheduler_cosine_constant_and_validation():
+    model = nn.Linear(4, 2)
+    opt = torch.optim.SGD(model.parameters(), lr=1e-3)
+
     sched = LearningRateScheduler(
         lradj="cosine",
         train_epochs=10,
         learning_rate=1e-3,
         warmup_epoch=2,
     )
-    opt = torch.optim.SGD(model.parameters(), lr=1e-3)
     sched.step(opt, 1)
     assert opt.param_groups[0]["lr"] == pytest.approx(0.55e-3)
     sched.step(opt, 2)
@@ -151,7 +156,7 @@ def test_early_stopping_and_lr_scheduler(tmp_path):
         LearningRateScheduler(lradj="custom", train_epochs=10, learning_rate=1e-3)
 
 
-def test_get_setting_and_str2bool():
+def test_get_setting_formats_retained_models():
     base = SimpleNamespace(
         model="STMWF",
         dataset_id="DF95",
@@ -178,8 +183,26 @@ def test_get_setting_and_str2bool():
     assert setting.startswith("CountMambaCNN_ATOM18_undefended_")
     assert "attn16-4_global_preln" in setting
 
+
+def test_str2bool_parses_truthy_falsy_and_rejects_invalid():
     assert str2bool("true") is True
     assert str2bool("0") is False
     assert str2bool(True) is True
     with pytest.raises(ValueError):
         str2bool("maybe")
+
+
+def test_output_redirection_mirrors_to_file_and_restores(tmp_path):
+    log_path = tmp_path / "logs" / "process.txt"
+    try:
+        output_redirection(log_path)
+        written = print("hello-tee-check")
+        assert written is None
+        assert isinstance(__import__("sys").stdout, TeeOutput)
+        assert __import__("sys").stdout.write("abc") == 3
+    finally:
+        restore_output()
+
+    content = log_path.read_text(encoding="utf-8")
+    assert "hello-tee-check" in content
+    assert "abc" in content

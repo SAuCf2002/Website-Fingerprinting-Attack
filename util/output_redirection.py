@@ -20,7 +20,7 @@ class TeeOutput:
         """初始化分流输出对象。
 
         参数：
-            terminal (TextIO): 原始终端输出流（`sys.__stdout__` 或 `sys.__stderr__`）。
+            terminal (TextIO): 原始终端输出流（如 `sys.__stdout__` 或 `sys.__stderr__`）。
             file (TextIO): 已打开的目标日志文件句柄。
 
         返回：
@@ -29,7 +29,16 @@ class TeeOutput:
         self.terminal = terminal
         self.file = file
 
-    def write(self, message: str) -> None:
+    @property
+    def encoding(self) -> str:
+        """代理底层终端编码，兼容 `tqdm` 等依赖标准 `TextIO` 属性的库。"""
+        return getattr(self.terminal, "encoding", "utf-8")
+
+    def isatty(self) -> bool:
+        """代理底层终端 TTY 状态判断，兼容进度条与终端着色工具。"""
+        return bool(getattr(self.terminal, "isatty", lambda: False)())
+
+    def write(self, message: str) -> int:
         """将消息同时写入终端与日志文件并立即刷新文件缓冲区。
 
         使用时机：
@@ -39,12 +48,13 @@ class TeeOutput:
             message (str): 待输出的字符串片段。
 
         返回：
-            None
+            int: 写入的字符长度（符合 `io.TextIOBase.write` 契约）。
         """
         self.terminal.write(message)
         self.file.write(message)
         # 立即 flush 保证长训练任务异常中断时日志文件不丢失最后几行报错
         self.file.flush()
+        return len(message)
 
     def flush(self) -> None:
         """同时刷新终端与文件缓冲区。
@@ -60,6 +70,26 @@ class TeeOutput:
         """
         self.terminal.flush()
         self.file.flush()
+
+
+def restore_output() -> None:
+    """关闭当前重定向日志文件句柄，并将 `sys.stdout` / `sys.stderr` 恢复为原始流。
+
+    使用时机：
+        实验结束清理阶段或单元测试收尾时调用，防止全局标准输出句柄泄漏。
+
+    参数：
+        无
+
+    返回：
+        None
+    """
+    if isinstance(sys.stdout, TeeOutput) and not sys.stdout.file.closed:
+        sys.stdout.file.close()
+    if isinstance(sys.stderr, TeeOutput) and not sys.stderr.file.closed:
+        sys.stderr.file.close()
+    sys.stdout = _ORIGINAL_STDOUT
+    sys.stderr = _ORIGINAL_STDERR
 
 
 def output_redirection(log_file: str | os.PathLike[str], mode: str = "w") -> None:
@@ -80,8 +110,7 @@ def output_redirection(log_file: str | os.PathLike[str], mode: str = "w") -> Non
     if parent:
         os.makedirs(parent, exist_ok=True)
     # 若上一次迭代已打开 TeeOutput，先关闭旧文件句柄避免句柄泄漏与跨实验串写
-    if isinstance(sys.stdout, TeeOutput) and not sys.stdout.file.closed:
-        sys.stdout.file.close()
+    restore_output()
     # stdout 与 stderr 共享同一文件句柄，避免双句柄各自维护写偏移量导致内容互相覆盖
     log = open(path, mode, encoding="utf-8")
     sys.stdout = TeeOutput(_ORIGINAL_STDOUT, log)

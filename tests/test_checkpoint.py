@@ -1,7 +1,5 @@
 """Contract tests for dual-format checkpoint loading and unwrapping (util.get_checkpoint)."""
 from collections import OrderedDict
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch.nn as nn
@@ -112,14 +110,14 @@ def test_resolve_checkpoint_loads_wrapper_pretrained_model(tmp_path):
     setting_dir.mkdir(parents=True)
     (setting_dir / "test_results.txt").write_text("F1: 0.8800\n", encoding="utf-8")
 
-    args = SimpleNamespace(
-        checkpoints=str(tmp_path / "ckpts"),
-        pretrained_model=str(pretrained_path),
+    state_dict, best_score, save_path = resolve_checkpoint(
+        tmp_path / "ckpts",
+        "exp_demo",
         is_training=False,
+        pretrained_model=pretrained_path,
         use_pretrained=False,
         num_tabs=1,
     )
-    state_dict, best_score, save_path = resolve_checkpoint(args, "exp_demo")
     assert best_score == pytest.approx(0.88)
     assert save_path == str(setting_dir / "checkpoint.pth")
     for key, ref in expected.items():

@@ -41,7 +41,7 @@ class EarlyStopping:
         self.patience = patience
         self.delta = delta
         self.metric_name = metric_name
-        self.best_score = None if best_score is None else abs(float(best_score))
+        self.best_score = None if best_score is None else float(best_score)
         self.verbose = verbose
 
         self.counter = 0
@@ -54,16 +54,16 @@ class EarlyStopping:
             训练循环每个 epoch 跑完验证集后调用一次。
 
         参数：
-            val_score (float): 当前 epoch 的验证分数（越大越优，如 `F1` 或 `AP@K`；内部取 `abs` 以兼容历史负值传参）。
+            val_score (float): 当前 epoch 的验证分数（越大越优，如 `F1` 或 `AP@K`）。
             model (torch.nn.Module): 当前模型实例（指标创新高时保存其 `state_dict()`）。
             checkpoint_path (str): 最佳权重保存的目标文件路径。
 
         返回：
             None: 原地更新 `self.best_score`、`self.counter`、`self.early_stop`，并在创新高时落盘权重。
         """
-        score = abs(float(val_score))
+        score = float(val_score)
         if self.best_score is None:
-            self.save_checkpoint(score, model, checkpoint_path)
+            self._save_checkpoint(score, model, checkpoint_path)
             self.best_score = score
         elif score <= self.best_score + self.delta:
             self.counter += 1
@@ -74,11 +74,11 @@ class EarlyStopping:
             if self.counter >= self.patience:
                 self.early_stop = True
         else:
-            self.save_checkpoint(score, model, checkpoint_path)
+            self._save_checkpoint(score, model, checkpoint_path)
             self.best_score = score
             self.counter = 0
 
-    def save_checkpoint(self, score: float, model: torch.nn.Module, checkpoint_path: str) -> None:
+    def _save_checkpoint(self, score: float, model: torch.nn.Module, checkpoint_path: str) -> None:
         """将当前模型权重以纯 `OrderedDict` 格式保存到磁盘。
 
         使用时机：
