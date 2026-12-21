@@ -36,6 +36,37 @@ def _create_synthetic_df_dataset(
             handle.create_dataset("last_indexs", data=last_indexs)
 
 
+def _make_test_config(dataset_root: Path, **overrides) -> EngineConfig:
+    """在测试中显式组装完整 EngineConfig，按需覆盖关注的字段。"""
+    params = dict(
+        model="DF",
+        dataset_root=dataset_root,
+        data_type="MTAF",
+        is_training=True,
+        device="cpu",
+        batch_size=2,
+        num_workers=0,
+        shuffle_val=False,
+        max_samples=None,
+        train_epochs=1,
+        learning_rate=1e-3,
+        weight_decay=0.0,
+        optimizer="Adam",
+        lradj="constant",
+        warmup_epoch=0,
+        skip_warmup=False,
+        patience=2,
+        early_stop_mode="strict",
+        label_smoothing=0.0,
+        gradient_accumulation_steps=1,
+        grad_clip_norm=1.0,
+        use_amp=False,
+        dump_probs_path=None,
+    )
+    params.update(overrides)
+    return EngineConfig(**params)
+
+
 def test_df_engine_run_train_test_checkpoint_and_probs_loop(tmp_path: Path) -> None:
     """验证 Engine.run() 在极小合成数据上跑通训练、验证、测试、checkpoint 保存/strict重载、报告与概率导出。"""
     dataset_dir = tmp_path / "data" / "synthetic_df"
@@ -47,19 +78,7 @@ def test_df_engine_run_train_test_checkpoint_and_probs_loop(tmp_path: Path) -> N
         output_root=tmp_path / "results",
     )
     dump_path = tmp_path / "probs" / "df_test_probs.npz"
-    config = EngineConfig(
-        model="DF",
-        dataset_root=dataset_dir,
-        is_training=True,
-        device="cpu",
-        batch_size=2,
-        train_epochs=1,
-        learning_rate=1e-3,
-        optimizer="Adam",
-        lradj="constant",
-        patience=2,
-        dump_probs_path=dump_path,
-    )
+    config = _make_test_config(dataset_dir, dump_probs_path=dump_path)
 
     setting = "DF_synth_unit_wd0.0_it1_0"
     ckpt_path = paths.checkpoint_root / setting / "checkpoint.pth"
@@ -92,13 +111,7 @@ def test_eval_only_mode_does_not_require_train_split(tmp_path: Path) -> None:
         checkpoint_root=tmp_path / "checkpoints",
         output_root=tmp_path / "results",
     )
-    config = EngineConfig(
-        model="DF",
-        dataset_root=dataset_dir,
-        is_training=False,
-        device="cpu",
-        batch_size=2,
-    )
+    config = _make_test_config(dataset_dir, is_training=False)
 
     with Engine(config, paths) as engine:
         assert engine.metadata.num_class == 3
@@ -163,15 +176,7 @@ def test_optional_model_hooks_are_delegated(tmp_path: Path) -> None:
         checkpoint_root=tmp_path / "checkpoints",
         output_root=tmp_path / "results",
     )
-    config = EngineConfig(
-        model="HookedDummy",
-        dataset_root=dataset_dir,
-        is_training=True,
-        device="cpu",
-        batch_size=2,
-        train_epochs=1,
-        learning_rate=1e-2,
-    )
+    config = _make_test_config(dataset_dir, model="HookedDummy", learning_rate=1e-2)
 
     with Engine(config, paths, model_factory=HookedDummyModel) as engine:
         engine.run("hooked")
@@ -194,13 +199,7 @@ def test_cuda_device_fails_fast_when_unavailable(tmp_path: Path) -> None:
         checkpoint_root=tmp_path / "checkpoints",
         output_root=tmp_path / "results",
     )
-    config = EngineConfig(
-        model="DF",
-        dataset_root=dataset_dir,
-        is_training=False,
-        device="cuda",
-        batch_size=2,
-    )
+    config = _make_test_config(dataset_dir, is_training=False, device="cuda")
 
     with pytest.raises(RuntimeError, match="CUDA"):
         Engine(config, paths)

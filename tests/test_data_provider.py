@@ -108,6 +108,7 @@ def test_create_dataloader_drop_last_only_for_train_and_max_samples(tmp_path: Pa
         root_path=tmp_path,
         flag="TRAIN",
         batch_size=2,
+        data_type="MTAF",
         num_workers=0,
         pin_memory=False,
     )
@@ -115,6 +116,7 @@ def test_create_dataloader_drop_last_only_for_train_and_max_samples(tmp_path: Pa
         root_path=tmp_path,
         flag="VAL",
         batch_size=2,
+        data_type="MTAF",
         num_workers=0,
         max_samples=3,
         pin_memory=False,
@@ -123,6 +125,7 @@ def test_create_dataloader_drop_last_only_for_train_and_max_samples(tmp_path: Pa
         root_path=tmp_path,
         flag="TEST",
         batch_size=2,
+        data_type="MTAF",
         num_workers=0,
         pin_memory=False,
     )

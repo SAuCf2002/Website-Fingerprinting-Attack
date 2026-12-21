@@ -15,35 +15,36 @@ from util.runtime import resolve_device
 
 @dataclass(frozen=True)
 class EngineConfig:
-    """单次训练或评估任务的不可变运行配置（显式替代旧版 `args: Any` 透传）。
+    """单次训练或评估任务的不可变运行配置（无重复默认值，由 CLI 入口统一提供并显式传入）。
 
     使用时机：
-        由 `run.py` 解析命令行参数后组装，或由测试代码直接构造并传入 `Engine`。
+        由 `run.py` 解析命令行参数后完整组装，或由测试代码显式构造并传入 `Engine`。
+        所有字段均不设默认值，避免与 `run.py` 默认值产生双份真相或漏传参数被静默掩盖。
     """
 
     model: str
     dataset_root: Path
-    data_type: str = "MTAF"
-    is_training: bool = True
-    device: str = "cuda"
-    batch_size: int = 128
-    num_workers: int = 0
-    shuffle_val: bool = False
-    max_samples: int | float | None = None
-    train_epochs: int = 150
-    learning_rate: float = 2e-3
-    weight_decay: float = 0.0
-    optimizer: str = "Adam"
-    lradj: str = "constant"
-    warmup_epoch: int = 0
-    skip_warmup: bool = False
-    patience: int = 50
-    early_stop_mode: str = "strict"
-    label_smoothing: float = 0.0
-    gradient_accumulation_steps: int = 1
-    grad_clip_norm: float = 1.0
-    use_amp: bool = False
-    dump_probs_path: Path | None = None
+    data_type: str
+    is_training: bool
+    device: str
+    batch_size: int
+    num_workers: int
+    shuffle_val: bool
+    max_samples: int | float | None
+    train_epochs: int
+    learning_rate: float
+    weight_decay: float
+    optimizer: str
+    lradj: str
+    warmup_epoch: int
+    skip_warmup: bool
+    patience: int
+    early_stop_mode: str
+    label_smoothing: float
+    gradient_accumulation_steps: int
+    grad_clip_norm: float
+    use_amp: bool
+    dump_probs_path: Path | None
 
 
 def build_model(model_name: str, metadata: DatasetMetadata) -> nn.Module:

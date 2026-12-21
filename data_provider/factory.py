@@ -69,28 +69,28 @@ def create_dataloader(
     root_path: str | os.PathLike[str],
     flag: str,
     batch_size: int,
-    data_type: str = "MTAF",
-    num_workers: int = 0,
+    data_type: str,
+    num_workers: int,
+    pin_memory: bool,
     shuffle: bool | None = None,
     max_samples: int | float | None = None,
-    pin_memory: bool = True,
 ) -> tuple[FeatureDataset, DataLoader]:
     """按显式参数构造只读数据集及对应的 PyTorch DataLoader。
 
     使用时机：
-        实验引擎初始化 `TRAIN`、`VAL`、`TEST` 数据管道时调用。
-        默认仅对 `TRAIN` 启用 `shuffle=True` 与 `drop_last=True`，确保验证与测试
-        始终覆盖全部样本且结果可复现；默认启用 `pin_memory=True` 加速 GPU 数据搬运。
+        引擎初始化 `TRAIN`、`VAL`、`TEST` 数据管道时调用。
+        仅对 `TRAIN` 启用 `drop_last=True` 与默认 `shuffle=True`，确保验证与测试
+        始终覆盖全部样本且结果可复现；`data_type`/`num_workers`/`pin_memory` 均由调用方显式传入。
 
     参数：
         root_path (str | os.PathLike[str]): Model Feature Dataset 所在目录。
         flag (str): 数据划分标识（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`）。
         batch_size (int): 批大小，必须 >= 1。
-        data_type (str): 数据集注册名，默认 `'MTAF'`（须存在于 `DATASET_REGISTRY`）。
-        num_workers (int): DataLoader 子进程数，默认 `0`。
-        shuffle (bool | None): 是否打乱样本；为 `None` 时 `TRAIN` 为 True、`VALID`/`TEST` 为 False。
-        max_samples (int | float | None): 可选只读样本数上限。
-        pin_memory (bool): 是否启用页锁定内存以加速主机到 GPU 传输，默认 True。
+        data_type (str): 数据集注册名（须存在于 `DATASET_REGISTRY`）。
+        num_workers (int): DataLoader 子进程数。
+        pin_memory (bool): 是否启用页锁定内存以加速主机到 GPU 传输。
+        shuffle (bool | None): 可选是否打乱样本；为 `None` 时 `TRAIN` 为 True、`VALID`/`TEST` 为 False。
+        max_samples (int | float | None): 可选只读样本数上限；为 `None` 时使用全量样本。
 
     返回：
         tuple[FeatureDataset, DataLoader]: `(dataset, dataloader)` 二元组。

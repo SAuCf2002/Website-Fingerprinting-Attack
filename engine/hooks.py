@@ -31,7 +31,7 @@ class ModelHooks:
         model: nn.Module,
         *,
         num_tabs: int,
-        label_smoothing: float = 0.0,
+        label_smoothing: float,
     ) -> None:
         """初始化模型钩子适配器与默认分类损失模块。
 

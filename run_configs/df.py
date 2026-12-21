@@ -16,26 +16,16 @@ from util.cli import str2bool
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# DF 权威训练超参默认配置（与论文及 experiments/DF 验证配方一致）
+# DF 专属训练配置（与 run.py 通用默认值一致的参数不在此重复声明）
 DF_BASE_ARGS: dict[str, str] = {
     "model": "DF",
-    "data": "MTAF",
-    "itr": "1",
-    "itr_start": "0",
-    "seed": "226",
-    "num_workers": "4",
-    "use_amp": "False",
-    "train_epochs": "150",
-    "batch_size": "128",
-    "gradient_accumulation_steps": "1",
-    "learning_rate": "0.002",
-    "warmup_epoch": "0",
-    "lradj": "constant",
-    "patience": "50",
-    "early_stop_mode": "strict",
     "optimizer": "Adam",
-    "label_smoothing": "0.0",
-    "weight_decay": "0.0",
+    "learning_rate": "0.002",
+    "lradj": "constant",
+    "batch_size": "128",
+    "train_epochs": "150",
+    "patience": "50",
+    "num_workers": "4",
     "redirect_output_to_checkpoint": "True",
 }
 
