@@ -64,8 +64,8 @@ def test_h5_single_label_metadata_and_read_only(tmp_path: Path) -> None:
     assert (h5_path.stat().st_size, h5_path.stat().st_mtime_ns) == before_stat
 
 
-def test_npz_multitab_metadata_and_default_full_mask(tmp_path: Path) -> None:
-    """验证多标签 NPZ 加载器正确推断 num_tabs，并在缺失 last_indexs 时默认全长有效。"""
+def test_h5_multitab_metadata_and_default_full_mask(tmp_path: Path) -> None:
+    """验证多标签 H5 加载器正确推断 num_tabs，并在缺失 last_indexs 时默认全长有效。"""
     X = np.ones((5, 12, 1), dtype=np.float32)
     y = np.array(
         [
@@ -77,23 +77,23 @@ def test_npz_multitab_metadata_and_default_full_mask(tmp_path: Path) -> None:
         ],
         dtype=np.int64,
     )
-    np.savez(tmp_path / "VALID.npz", X=X, y=y)
+    _write_h5_split(tmp_path / "VALID.h5", X, y)
 
-    dataset = FeatureDataset(root_path=tmp_path, flag="VAL")
-    meta = dataset.metadata
-    assert meta.num_class == 4
-    assert meta.num_tabs == 2
-    assert meta.seq_len == 12
-    assert meta.num_channels == 1
-    assert meta.num_samples == 5
-    assert meta.is_multitab is True
+    with FeatureDataset(root_path=tmp_path, flag="VAL") as dataset:
+        meta = dataset.metadata
+        assert meta.num_class == 4
+        assert meta.num_tabs == 2
+        assert meta.seq_len == 12
+        assert meta.num_channels == 1
+        assert meta.num_samples == 5
+        assert meta.is_multitab is True
 
-    sample_x, sample_y, mask = dataset[0]
-    assert sample_x.shape == (12, 1)
-    assert sample_y.shape == (4,)
-    assert sample_y.dtype == torch.float32
-    assert mask.shape == (12,)
-    assert mask.all()
+        sample_x, sample_y, mask = dataset[0]
+        assert sample_x.shape == (12, 1)
+        assert sample_y.shape == (4,)
+        assert sample_y.dtype == torch.float32
+        assert mask.shape == (12,)
+        assert mask.all()
 
 
 def test_create_dataloader_drop_last_only_for_train_and_max_samples(tmp_path: Path) -> None:
@@ -145,17 +145,17 @@ def test_create_dataloader_drop_last_only_for_train_and_max_samples(tmp_path: Pa
 
 
 def test_missing_dataset_file_raises_file_not_found(tmp_path: Path) -> None:
-    """验证目录中既无 .h5 也无 .npz 时明确抛出 FileNotFoundError。"""
+    """验证目录中缺少对应 .h5 文件时明确抛出 FileNotFoundError。"""
     with pytest.raises(FileNotFoundError):
         FeatureDataset(root_path=tmp_path, flag="TEST")
 
 
-def test_open_world_multitab_infers_num_tabs_across_all_rows_and_npz_is_picklable(tmp_path: Path) -> None:
-    """验证开集多标签（首行全 0 监控标签）能正确推导 num_tabs，且 NPZ 数据集支持多进程 pickle 懒打开。"""
+def test_open_world_multitab_infers_num_tabs_across_all_rows_and_h5_is_picklable(tmp_path: Path) -> None:
+    """验证开集多标签（首行全 0 监控标签）能正确推导 num_tabs，且 H5 数据集支持多进程 pickle 懒打开。"""
     X = np.ones((3, 10, 1), dtype=np.float32)
     # 首行 0 个激活监控标签（开集背景样本），后续行有 2 个激活标签
     y = np.array([[0, 0, 0, 0], [1, 0, 1, 0], [0, 1, 0, 1]], dtype=np.int64)
-    np.savez(tmp_path / "TEST.npz", X=X, y=y)
+    _write_h5_split(tmp_path / "TEST.h5", X, y)
 
     with FeatureDataset(root_path=tmp_path, flag="TEST") as dataset:
         assert dataset.metadata.num_tabs == 2

@@ -1,6 +1,6 @@
 """严格只读的 Model Feature Dataset 加载器与显式元数据定义。
 
-本模块仅负责从已离线构建好的 `.h5` 或 `.npz` Model Feature Dataset 读取张量样本，
+本模块仅负责从已离线构建好的分块 `.h5` Model Feature Dataset 读取张量样本，
 不执行任何磁盘写入、防御模拟、在线随机截断或命令行参数反向修改。
 """
 from __future__ import annotations
@@ -112,10 +112,11 @@ def _infer_label_metadata(y_array: np.ndarray) -> tuple[int, int, bool]:
 
 
 class FeatureDataset(Dataset):
-    """严格只读的 Model Feature Dataset（支持 `.h5` 与 `.npz` 格式）。
+    """严格只读的 HDF5（`.h5`）Model Feature Dataset。
 
     使用时机：
-        训练、验证和测试阶段读取已离线生成好的特征数据集（含 `X`、`y` 及可选 `last_indexs`）。
+        训练、验证和测试阶段按需逐块读取已离线生成好的分块 `.h5` 特征数据集
+        （含 `X`、`y` 及可选 `last_indexs`）。
         支持上下文管理器或显式 `close()` 释放 HDF5 文件句柄，并兼容多进程 DataLoader。
     """
 
@@ -125,44 +126,33 @@ class FeatureDataset(Dataset):
         flag: str = "TRAIN",
         max_samples: int | float | None = None,
     ) -> None:
-        """初始化只读特征数据集并提取显式 `DatasetMetadata`。
+        """初始化只读 HDF5 特征数据集并提取显式 `DatasetMetadata`。
 
         参数：
-            root_path (str | os.PathLike[str]): 包含 `TRAIN/VALID/TEST` `.h5` 或 `.npz` 文件的目录路径。
+            root_path (str | os.PathLike[str]): 包含 `TRAIN.h5`/`VALID.h5`/`TEST.h5` 的目录路径。
             flag (str): 数据划分标识（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`），默认 `'TRAIN'`。
             max_samples (int | float | None): 可选只读样本截断上限（`None` 为全量，
                 `(0, 1]` 浮点为比例，`> 1` 为绝对条数）。
 
         返回：
-            None: 若目录中既无 `.npz` 也无 `.h5`，抛出 `FileNotFoundError`。
+            None: 若目录中不存在对应的 `.h5` 文件，抛出 `FileNotFoundError`。
         """
         self.root_path = Path(root_path)
         self.flag = normalize_split_flag(flag)
-        self._h5_path: Path | None = None
-        self._npz_path: Path | None = None
+        self._h5_path = self.root_path / f"{self.flag}.h5"
         self._h5_file: Any = None
-        self._npz_file: Any = None
         self._X: Any = None
         self._y: np.ndarray
         self._last_indexs: np.ndarray | None = None
 
-        npz_path = self.root_path / f"{self.flag}.npz"
-        h5_path = self.root_path / f"{self.flag}.h5"
-
-        if npz_path.is_file():
-            self._npz_path = npz_path
-            self._ensure_data_open()
-            y_all = np.asarray(self._npz_file["y"])
-            last_all = np.asarray(self._npz_file["last_indexs"]) if "last_indexs" in self._npz_file else None
-        elif h5_path.is_file():
-            self._h5_path = h5_path
-            self._ensure_data_open()
-            y_all = np.asarray(self._h5_file["y"][:])
-            last_all = np.asarray(self._h5_file["last_indexs"][:]) if "last_indexs" in self._h5_file else None
-        else:
+        if not self._h5_path.is_file():
             raise FileNotFoundError(
-                f"Model Feature Dataset not found: expected {npz_path} or {h5_path}."
+                f"Model Feature Dataset not found: expected {self._h5_path}."
             )
+
+        self._ensure_h5_open()
+        y_all = np.asarray(self._h5_file["y"][:])
+        last_all = np.asarray(self._h5_file["last_indexs"][:]) if "last_indexs" in self._h5_file else None
 
         if self._X.ndim != 3:
             self.close()
@@ -203,8 +193,8 @@ class FeatureDataset(Dataset):
         """
         return self._metadata
 
-    def _ensure_data_open(self) -> None:
-        """按需打开底层只读 HDF5 或 NPZ 文件句柄（兼容多进程 DataLoader 懒打开）。
+    def _ensure_h5_open(self) -> None:
+        """按需打开底层只读 HDF5 文件句柄（兼容多进程 DataLoader 懒打开）。
 
         使用时机：
             内部辅助函数，由 `__init__` 与 `__getitem__` 在访问特征矩阵前调用。
@@ -215,7 +205,7 @@ class FeatureDataset(Dataset):
         返回：
             None
         """
-        if self._h5_path is not None and self._h5_file is None:
+        if self._h5_file is None:
             import h5py
 
             # 只读模式下关闭 HDF5 文件锁（locking=False），消除多 worker 竞争并配置读缓存
@@ -227,16 +217,11 @@ class FeatureDataset(Dataset):
                 rdcc_nslots=200003,
             )
             self._X = self._h5_file["X"]
-        elif self._npz_path is not None and self._npz_file is None:
-            # 使用只读内存映射打开 .npz，避免无谓拷贝磁盘大数组
-            self._npz_file = np.load(self._npz_path, mmap_mode="r", allow_pickle=False)
-            self._X = self._npz_file["X"]
 
     def __getstate__(self) -> dict[str, Any]:
-        """序列化前剥离不可跨进程传递的 HDF5 / NPZ 文件句柄，供子进程懒打开。"""
+        """序列化前剥离不可跨进程传递的 HDF5 文件句柄，供子进程懒打开。"""
         state = self.__dict__.copy()
         state["_h5_file"] = None
-        state["_npz_file"] = None
         state["_X"] = None
         return state
 
@@ -259,7 +244,7 @@ class FeatureDataset(Dataset):
                 - `label`: 单标签为 0 维 `int64` 标量张量，多标签为 `(num_class,)` `float32` 张量；
                 - `padding_mask`: `bool` 张量，形状 `(seq_len,)`，有效前缀位置为 True，其余为 False。
         """
-        self._ensure_data_open()
+        self._ensure_h5_open()
         raw_x = np.array(self._X[index], dtype=np.float32, copy=True)
         feature = torch.from_numpy(raw_x)
 
@@ -281,7 +266,7 @@ class FeatureDataset(Dataset):
         return feature, label, padding_mask
 
     def close(self) -> None:
-        """安全关闭底层打开的 `.h5` 或 `.npz` 文件句柄。
+        """安全关闭底层打开的 `.h5` 文件句柄。
 
         使用时机：
             实验结束或单元测试清理阶段调用，避免 Windows/Linux 文件句柄泄漏。
@@ -295,10 +280,6 @@ class FeatureDataset(Dataset):
         if self._h5_file is not None:
             self._h5_file.close()
             self._h5_file = None
-            self._X = None
-        if self._npz_file is not None:
-            self._npz_file.close()
-            self._npz_file = None
             self._X = None
 
     def __enter__(self) -> FeatureDataset:
