@@ -100,8 +100,9 @@ def _infer_label_metadata(y_array: np.ndarray) -> tuple[int, int, bool]:
     """
     if y_array.ndim == 2 and y_array.shape[1] > 1:
         num_class = int(y_array.shape[1])
-        # 多标签场景下每条样本激活的正标签数即为 num_tabs（至少为 2 才视作多标签）
-        num_tabs = max(1, int(np.sum(y_array[0])))
+        # 遍历全部样本统计单条样本最大激活标签数，避免开集多标签第 0 条恰好全 0/单激活导致误判
+        max_active = int(np.max(np.sum(y_array > 0, axis=1))) if y_array.shape[0] > 0 else 2
+        num_tabs = max(2, max_active)
         return num_class, num_tabs, True
 
     flat = y_array.reshape(-1)
@@ -138,6 +139,7 @@ class FeatureDataset(Dataset):
         self.root_path = Path(root_path)
         self.flag = normalize_split_flag(flag)
         self._h5_path: Path | None = None
+        self._npz_path: Path | None = None
         self._h5_file: Any = None
         self._npz_file: Any = None
         self._X: Any = None
@@ -148,24 +150,13 @@ class FeatureDataset(Dataset):
         h5_path = self.root_path / f"{self.flag}.h5"
 
         if npz_path.is_file():
-            # 使用只读内存映射打开 .npz，避免无谓拷贝磁盘大数组
-            self._npz_file = np.load(npz_path, mmap_mode="r", allow_pickle=False)
-            self._X = self._npz_file["X"]
+            self._npz_path = npz_path
+            self._ensure_data_open()
             y_all = np.asarray(self._npz_file["y"])
             last_all = np.asarray(self._npz_file["last_indexs"]) if "last_indexs" in self._npz_file else None
         elif h5_path.is_file():
-            import h5py
-
             self._h5_path = h5_path
-            # 只读模式下关闭 HDF5 文件锁（locking=False），消除多 worker 竞争并配置读缓存
-            self._h5_file = h5py.File(
-                h5_path,
-                "r",
-                locking=False,
-                rdcc_nbytes=512 * 1024 * 1024,
-                rdcc_nslots=200003,
-            )
-            self._X = self._h5_file["X"]
+            self._ensure_data_open()
             y_all = np.asarray(self._h5_file["y"][:])
             last_all = np.asarray(self._h5_file["last_indexs"][:]) if "last_indexs" in self._h5_file else None
         else:
@@ -212,11 +203,11 @@ class FeatureDataset(Dataset):
         """
         return self._metadata
 
-    def _ensure_h5_open(self) -> None:
-        """在多进程 DataLoader worker 中按需延迟打开只读 HDF5 文件句柄。
+    def _ensure_data_open(self) -> None:
+        """按需打开底层只读 HDF5 或 NPZ 文件句柄（兼容多进程 DataLoader 懒打开）。
 
         使用时机：
-            内部辅助函数，由 `__getitem__` 在访问 HDF5 数据前调用。
+            内部辅助函数，由 `__init__` 与 `__getitem__` 在访问特征矩阵前调用。
 
         参数：
             无
@@ -227,6 +218,7 @@ class FeatureDataset(Dataset):
         if self._h5_path is not None and self._h5_file is None:
             import h5py
 
+            # 只读模式下关闭 HDF5 文件锁（locking=False），消除多 worker 竞争并配置读缓存
             self._h5_file = h5py.File(
                 self._h5_path,
                 "r",
@@ -235,13 +227,17 @@ class FeatureDataset(Dataset):
                 rdcc_nslots=200003,
             )
             self._X = self._h5_file["X"]
+        elif self._npz_path is not None and self._npz_file is None:
+            # 使用只读内存映射打开 .npz，避免无谓拷贝磁盘大数组
+            self._npz_file = np.load(self._npz_path, mmap_mode="r", allow_pickle=False)
+            self._X = self._npz_file["X"]
 
     def __getstate__(self) -> dict[str, Any]:
-        """序列化前剥离不可跨进程传递的 HDF5 文件句柄，供子进程懒打开。"""
+        """序列化前剥离不可跨进程传递的 HDF5 / NPZ 文件句柄，供子进程懒打开。"""
         state = self.__dict__.copy()
-        if self._h5_path is not None:
-            state["_h5_file"] = None
-            state["_X"] = None
+        state["_h5_file"] = None
+        state["_npz_file"] = None
+        state["_X"] = None
         return state
 
     def __len__(self) -> int:
@@ -263,14 +259,15 @@ class FeatureDataset(Dataset):
                 - `label`: 单标签为 0 维 `int64` 标量张量，多标签为 `(num_class,)` `float32` 张量；
                 - `padding_mask`: `bool` 张量，形状 `(seq_len,)`，有效前缀位置为 True，其余为 False。
         """
-        self._ensure_h5_open()
+        self._ensure_data_open()
         raw_x = np.array(self._X[index], dtype=np.float32, copy=True)
         feature = torch.from_numpy(raw_x)
 
         if self._metadata.is_multitab:
             label = torch.tensor(self._y[index], dtype=torch.float32)
         else:
-            label = torch.tensor(int(self._y[index]), dtype=torch.long)
+            # 使用 .item() 兼容单标签 (N,) 与 (N, 1) 两种存储形状及 NumPy 2.x
+            label = torch.tensor(int(np.asarray(self._y[index]).item()), dtype=torch.long)
 
         seq_len = self._metadata.seq_len
         padding_mask = torch.zeros(seq_len, dtype=torch.bool)
@@ -305,7 +302,9 @@ class FeatureDataset(Dataset):
             self._X = None
 
     def __enter__(self) -> FeatureDataset:
+        """进入上下文管理器并返回当前数据集实例。"""
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        """退出上下文管理器时自动关闭底层只读文件句柄。"""
         self.close()

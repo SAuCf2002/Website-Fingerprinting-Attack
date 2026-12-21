@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 from data_provider.factory import DATASET_REGISTRY
-from exp.classification import ClassificationExperiment, ExperimentConfig
+from exp.classification import ClassificationExperiment, ExperimentConfig, resolve_device
 from model import REGISTERED_MODELS
 from util.checkpoint import resolve_checkpoint
 from util.cli import str2bool
@@ -133,30 +133,26 @@ def _set_seed(seed: int, use_cuda: bool) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _configure_cuda_acceleration(device_spec: str) -> None:
-    """当目标设备为 CUDA 时校验 GPU 可用性并启用高性能内核选项。
+def _configure_cuda_acceleration(device_spec: str) -> torch.device:
+    """校验目标设备并在 CUDA 模式下启用高性能内核选项。
 
     使用时机：
-        CLI 解析参数后、进入实验迭代前调用；若请求 CUDA 但无可用 GPU 立即抛出 `RuntimeError`。
+        CLI 解析参数后、进入实验迭代前调用；复用 `exp.classification.resolve_device` 执行统一 GPU 校验。
 
     参数：
         device_spec (str): 目标设备字符串（如 `'cuda'`、`'cuda:0'`）。
 
     返回：
-        None
+        torch.device: 校验通过的 PyTorch 设备对象。
     """
-    device = torch.device(device_spec)
-    if device.type != "cuda":
-        return
-    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
-        raise RuntimeError(
-            f"CUDA device {device_spec!r} requested, but no CUDA GPU is available."
-        )
-    # 启用 cuDNN 自动算法寻优与 TF32 加速，最大化训练与推理吞吐
-    torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    device = resolve_device(device_spec)
+    if device.type == "cuda":
+        # 启用 cuDNN 自动算法寻优与 TF32 加速，最大化训练与推理吞吐
+        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    return device
 
 
 def _build_experiment_config(args: argparse.Namespace, paths: ProjectPaths) -> ExperimentConfig:
@@ -220,14 +216,14 @@ def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    _configure_cuda_acceleration(args.device)
+    device = _configure_cuda_acceleration(args.device)
     paths = resolve_project_paths(
         data_root=args.data_root,
         checkpoint_root=args.checkpoint_root,
         output_root=args.output_root,
     )
     config = _build_experiment_config(args, paths)
-    use_cuda = torch.device(args.device).type == "cuda"
+    use_cuda = device.type == "cuda"
 
     all_results: list[dict[str, float]] = []
     for itr_idx in range(args.itr_start, args.itr_start + args.itr):

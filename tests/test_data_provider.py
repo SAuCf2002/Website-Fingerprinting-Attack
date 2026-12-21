@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import pickle
 
 import h5py
 import numpy as np
@@ -147,3 +148,39 @@ def test_missing_dataset_file_raises_file_not_found(tmp_path: Path) -> None:
     """验证目录中既无 .h5 也无 .npz 时明确抛出 FileNotFoundError。"""
     with pytest.raises(FileNotFoundError):
         FeatureDataset(root_path=tmp_path, flag="TEST")
+
+
+def test_open_world_multitab_infers_num_tabs_across_all_rows_and_npz_is_picklable(tmp_path: Path) -> None:
+    """验证开集多标签（首行全 0 监控标签）能正确推导 num_tabs，且 NPZ 数据集支持多进程 pickle 懒打开。"""
+    X = np.ones((3, 10, 1), dtype=np.float32)
+    # 首行 0 个激活监控标签（开集背景样本），后续行有 2 个激活标签
+    y = np.array([[0, 0, 0, 0], [1, 0, 1, 0], [0, 1, 0, 1]], dtype=np.int64)
+    np.savez(tmp_path / "TEST.npz", X=X, y=y)
+
+    with FeatureDataset(root_path=tmp_path, flag="TEST") as dataset:
+        assert dataset.metadata.num_tabs == 2
+        assert dataset.metadata.is_multitab is True
+
+        restored = pickle.loads(pickle.dumps(dataset))
+        try:
+            fx, fy, fmask = restored[1]
+            assert fx.shape == (10, 1)
+            assert fy.tolist() == [1.0, 0.0, 1.0, 0.0]
+            assert fmask.all()
+        finally:
+            restored.close()
+
+
+def test_single_label_column_vector_shape_is_supported(tmp_path: Path) -> None:
+    """验证单标签 (N, 1) 列向量存储格式可正确读取为标量 long 标签（兼容 NumPy 2.x）。"""
+    X = np.zeros((3, 8, 1), dtype=np.float32)
+    y = np.array([[0], [2], [1]], dtype=np.int64)
+    _write_h5_split(tmp_path / "TEST.h5", X, y)
+
+    with FeatureDataset(root_path=tmp_path, flag="TEST") as dataset:
+        assert dataset.metadata.num_class == 3
+        assert dataset.metadata.num_tabs == 1
+        assert dataset.metadata.is_multitab is False
+        _, label, _ = dataset[1]
+        assert label.ndim == 0
+        assert label.item() == 2

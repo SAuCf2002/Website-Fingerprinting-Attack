@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 import inspect
 import math
@@ -24,7 +25,7 @@ import torch.nn as nn
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 
-from data_provider.dataset import DatasetMetadata, FeatureDataset
+from data_provider.dataset import DatasetMetadata, FeatureDataset, normalize_split_flag
 from data_provider.factory import create_dataloader, unpack_batch
 from model import get_model_class
 from util.checkpoint import load_checkpoint_state_dict
@@ -70,11 +71,11 @@ class ExperimentConfig:
     dump_probs_path: Path | None = None
 
 
-def _resolve_device(device_spec: str) -> torch.device:
+def resolve_device(device_spec: str) -> torch.device:
     """将设备字符串解析为 `torch.device`，请求 CUDA 且无可用 GPU 时立即报错。
 
     使用时机：
-        内部辅助函数，由 `ClassificationExperiment.__init__` 调用。
+        由 `run.py` 与 `ClassificationExperiment.__init__` 共享调用，确保 GPU 校验逻辑单一一致。
 
     参数：
         device_spec (str): 目标设备描述，默认 `'cuda'`（也可指定 `'cuda:0'`，或在单元测试中显式传入 `'cpu'`）。
@@ -83,9 +84,9 @@ def _resolve_device(device_spec: str) -> torch.device:
         torch.device: 校验通过的 PyTorch 设备对象；请求 CUDA 而不可用时抛出 `RuntimeError`。
     """
     device = torch.device(device_spec)
-    if device.type == "cuda" and not torch.cuda.is_available():
+    if device.type == "cuda" and (not torch.cuda.is_available() or torch.cuda.device_count() == 0):
         raise RuntimeError(
-            f"CUDA device {device_spec!r} was requested, but torch.cuda.is_available() is False."
+            f"CUDA device {device_spec!r} was requested, but no CUDA GPU is available."
         )
     return device
 
@@ -151,7 +152,7 @@ class ClassificationExperiment:
             )
         self.config = config
         self.paths = paths
-        self.device = _resolve_device(config.device)
+        self.device = resolve_device(config.device)
         self._pin_memory = self.device.type == "cuda"
 
         self.train_data: FeatureDataset | None = None
@@ -200,7 +201,7 @@ class ClassificationExperiment:
         返回：
             tuple[FeatureDataset, DataLoader]: 对应划分的数据集与加载器。
         """
-        max_samples = self.config.max_samples if flag.upper() in ("VAL", "VALID") else None
+        max_samples = self.config.max_samples if normalize_split_flag(flag) == "VALID" else None
         return create_dataloader(
             root_path=self.config.dataset_root,
             flag=flag,
@@ -372,14 +373,11 @@ class ClassificationExperiment:
             batch_losses: list[float] = []
             optimizer.zero_grad(set_to_none=True)
 
+            amp_context = autocast("cuda") if use_amp else nullcontext()
             for step_idx, batch_data in enumerate(self.train_loader):
                 batch_x, labels, padding_mask = unpack_batch(self.device, batch_data)
 
-                if use_amp:
-                    with autocast("cuda"):
-                        outputs = self.model(batch_x, padding_mask)
-                        loss = self._compute_train_loss(outputs, labels, padding_mask)
-                else:
+                with amp_context:
                     outputs = self.model(batch_x, padding_mask)
                     loss = self._compute_train_loss(outputs, labels, padding_mask)
 
@@ -478,14 +476,11 @@ class ClassificationExperiment:
         weighted_loss_sum = 0.0
         total_samples = 0
 
+        amp_context = autocast("cuda") if use_amp else nullcontext()
         with torch.no_grad():
             for batch_data in loader:
                 batch_x, labels, padding_mask = unpack_batch(self.device, batch_data)
-                if use_amp:
-                    with autocast("cuda"):
-                        raw_outputs = self.model(batch_x, padding_mask)
-                        loss = self._compute_eval_loss(raw_outputs, labels, padding_mask)
-                else:
+                with amp_context:
                     raw_outputs = self.model(batch_x, padding_mask)
                     loss = self._compute_eval_loss(raw_outputs, labels, padding_mask)
 
@@ -588,7 +583,9 @@ class ClassificationExperiment:
                 dataset.close()
 
     def __enter__(self) -> ClassificationExperiment:
+        """进入上下文管理器并返回当前实验引擎实例。"""
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        """退出上下文管理器时自动关闭所有已打开的数据集句柄。"""
         self.close()
