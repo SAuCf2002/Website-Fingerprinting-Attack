@@ -5,23 +5,41 @@ import numpy as np
 import torch
 
 
-def classification_metrics(predictions, labels, total_loss, num_classes):
-    """Vectorized single-label confusion-matrix metrics."""
-    predictions = np.asarray(predictions, dtype=np.int64).reshape(-1)
-    labels = np.asarray(labels, dtype=np.int64).reshape(-1)
+def _to_numpy(arr) -> np.ndarray:
+    if isinstance(arr, torch.Tensor):
+        return arr.detach().cpu().numpy()
+    return np.asarray(arr)
+
+
+def _confusion_components(y_pred, y_true, num_classes: int):
+    preds = np.asarray(y_pred, dtype=np.int64).reshape(-1)
+    labels = np.asarray(y_true, dtype=np.int64).reshape(-1)
     confusion = np.bincount(
-        labels * num_classes + predictions,
+        labels * num_classes + preds,
         minlength=num_classes ** 2,
     ).reshape(num_classes, num_classes)
-    true_positive = np.diag(confusion).astype(np.float64)
+    tp = np.diag(confusion).astype(np.float64)
     actual = confusion.sum(axis=1)
     predicted = confusion.sum(axis=0)
     total = len(labels)
+    return preds, labels, tp, actual, predicted, total
 
-    precision = np.divide(true_positive, predicted, out=np.zeros(num_classes), where=predicted != 0)
-    recall = np.divide(true_positive, actual, out=np.zeros(num_classes), where=actual != 0)
+
+def _average_per_class(values: np.ndarray, weights: np.ndarray, average: str) -> float:
+    if average == "macro":
+        return float(np.mean(values))
+    if average == "weighted":
+        return float(np.average(values, weights=weights))
+    raise ValueError(f"Unsupported average mode: {average!r}; expected 'macro', 'micro', or 'weighted'.")
+
+
+def classification_metrics(predictions, labels, total_loss, num_classes):
+    """Vectorized single-label confusion-matrix metrics."""
+    preds, trues, tp, actual, predicted, total = _confusion_components(predictions, labels, num_classes)
+    precision = np.divide(tp, predicted, out=np.zeros(num_classes), where=predicted != 0)
+    recall = np.divide(tp, actual, out=np.zeros(num_classes), where=actual != 0)
     false_positive_rate = np.divide(
-        predicted - true_positive,
+        predicted - tp,
         total - actual,
         out=np.zeros(num_classes),
         where=(total - actual) != 0,
@@ -34,7 +52,7 @@ def classification_metrics(predictions, labels, total_loss, num_classes):
     )
     return {
         "total_loss": total_loss,
-        "accuracy": float(np.mean(predictions == labels)),
+        "accuracy": float(np.mean(preds == trues)),
         "recall": float(np.mean(recall)),
         "precision": float(np.mean(precision)),
         "f1": float(np.mean(f1)),
@@ -63,23 +81,11 @@ def metric_accuracy(y_pred, y_true):
 
 
 def metric_recall(y_pred, y_true, num_classes, average="macro"):
-    y_pred = np.asarray(y_pred)
-    y_true = np.asarray(y_true)
+    preds, trues, tp, actual, _, total = _confusion_components(y_pred, y_true, num_classes)
     if average == "micro":
-        return float(np.sum(y_pred == y_true) / len(y_true))
-
-    recall_per_class = np.zeros(num_classes, dtype=np.float64)
-    for c in range(num_classes):
-        tp = np.sum((y_pred == c) & (y_true == c))
-        fn = np.sum((y_pred != c) & (y_true == c))
-        recall_per_class[c] = 0.0 if tp + fn == 0 else tp / (tp + fn)
-
-    if average == "macro":
-        return float(np.mean(recall_per_class))
-    if average == "weighted":
-        class_counts = np.bincount(y_true, minlength=num_classes)
-        return float(np.average(recall_per_class, weights=class_counts))
-    raise ValueError(f"Unsupported average mode: {average!r}; expected 'macro', 'micro', or 'weighted'.")
+        return float(np.sum(preds == trues) / total)
+    recall = np.divide(tp, actual, out=np.zeros(num_classes), where=actual != 0)
+    return _average_per_class(recall, actual, average)
 
 
 def metric_tpr(y_pred, y_true, num_classes, average="macro"):
@@ -87,89 +93,45 @@ def metric_tpr(y_pred, y_true, num_classes, average="macro"):
 
 
 def metric_precision(y_pred, y_true, num_classes, average="macro"):
-    y_pred = np.asarray(y_pred)
-    y_true = np.asarray(y_true)
+    preds, trues, tp, actual, predicted, total = _confusion_components(y_pred, y_true, num_classes)
     if average == "micro":
-        return float(np.sum(y_pred == y_true) / len(y_true))
-
-    precision_per_class = np.zeros(num_classes, dtype=np.float64)
-    for c in range(num_classes):
-        tp = np.sum((y_pred == c) & (y_true == c))
-        fp = np.sum((y_pred == c) & (y_true != c))
-        precision_per_class[c] = 0.0 if tp + fp == 0 else tp / (tp + fp)
-
-    if average == "macro":
-        return float(np.mean(precision_per_class))
-    if average == "weighted":
-        class_counts = np.bincount(y_true, minlength=num_classes)
-        return float(np.average(precision_per_class, weights=class_counts))
-    raise ValueError(f"Unsupported average mode: {average!r}; expected 'macro', 'micro', or 'weighted'.")
+        return float(np.sum(preds == trues) / total)
+    precision = np.divide(tp, predicted, out=np.zeros(num_classes), where=predicted != 0)
+    return _average_per_class(precision, actual, average)
 
 
 def metric_f1(y_pred, y_true, num_classes, average="macro"):
-    y_pred = np.asarray(y_pred)
-    y_true = np.asarray(y_true)
+    preds, trues, tp, actual, predicted, total = _confusion_components(y_pred, y_true, num_classes)
     if average == "micro":
-        precision = metric_precision(y_pred, y_true, num_classes, average="micro")
-        recall = metric_recall(y_pred, y_true, num_classes, average="micro")
-        return 0.0 if precision + recall == 0 else float(2 * precision * recall / (precision + recall))
-
-    f1_per_class = np.zeros(num_classes, dtype=np.float64)
-    for c in range(num_classes):
-        tp = np.sum((y_pred == c) & (y_true == c))
-        fp = np.sum((y_pred == c) & (y_true != c))
-        fn = np.sum((y_pred != c) & (y_true == c))
-        if tp + fp == 0 or tp + fn == 0:
-            f1_per_class[c] = 0.0
-        else:
-            prec = tp / (tp + fp)
-            rec = tp / (tp + fn)
-            f1_per_class[c] = 0.0 if prec + rec == 0 else 2 * prec * rec / (prec + rec)
-
-    if average == "macro":
-        return float(np.mean(f1_per_class))
-    if average == "weighted":
-        class_counts = np.bincount(y_true, minlength=num_classes)
-        return float(np.average(f1_per_class, weights=class_counts))
-    raise ValueError(f"Unsupported average mode: {average!r}; expected 'macro', 'micro', or 'weighted'.")
+        acc = float(np.sum(preds == trues) / total)
+        return acc
+    precision = np.divide(tp, predicted, out=np.zeros(num_classes), where=predicted != 0)
+    recall = np.divide(tp, actual, out=np.zeros(num_classes), where=actual != 0)
+    f1 = np.divide(2 * precision * recall, precision + recall, out=np.zeros(num_classes), where=(precision + recall) != 0)
+    return _average_per_class(f1, actual, average)
 
 
 def metric_fpr(y_pred, y_true, num_classes, average="macro"):
-    y_pred = np.asarray(y_pred)
-    y_true = np.asarray(y_true)
+    preds, trues, tp, actual, predicted, total = _confusion_components(y_pred, y_true, num_classes)
     if average == "micro":
-        fp_total = np.sum(y_pred != y_true)
-        return float(fp_total / len(y_true))
-
-    fpr_per_class = np.zeros(num_classes, dtype=np.float64)
-    for c in range(num_classes):
-        fp = np.sum((y_pred == c) & (y_true != c))
-        tn = np.sum((y_pred != c) & (y_true != c))
-        fpr_per_class[c] = 0.0 if fp + tn == 0 else fp / (fp + tn)
-
-    if average == "macro":
-        return float(np.mean(fpr_per_class))
-    if average == "weighted":
-        total = len(y_true)
-        negative_counts = np.array([total - np.sum(y_true == i) for i in range(num_classes)], dtype=np.float64)
-        return float(np.average(fpr_per_class, weights=negative_counts))
-    raise ValueError(f"Unsupported average mode: {average!r}; expected 'macro', 'micro', or 'weighted'.")
+        return float(np.sum(preds != trues) / total)
+    negatives = total - actual
+    fpr = np.divide(predicted - tp, negatives, out=np.zeros(num_classes), where=negatives != 0)
+    return _average_per_class(fpr, negatives, average)
 
 
 def metric_p_ap(preds, trues, max_k=5):
     """Compute multi-label P@1..P@max_k and AP@1..AP@max_k (in percentage)."""
-    if isinstance(preds, torch.Tensor):
-        preds = preds.detach().cpu().numpy()
-    if isinstance(trues, torch.Tensor):
-        trues = trues.detach().cpu().numpy()
+    preds_np = _to_numpy(preds)
+    trues_np = _to_numpy(trues)
 
     results = {}
-    num_samples = preds.shape[0]
+    num_samples = preds_np.shape[0]
     tp = {k: 0 for k in range(1, max_k + 1)}
 
     for i in range(num_samples):
-        cur_pred = preds[i]
-        cur_true = trues[i]
+        cur_pred = preds_np[i]
+        cur_true = trues_np[i]
         for k in range(1, max_k + 1):
             top_k_indexes = cur_pred.argsort()[-k:]
             for index in top_k_indexes:
@@ -188,13 +150,8 @@ def metric_p_ap(preds, trues, max_k=5):
 
 def micro_pr_curve(probs, labels):
     """Compute micro-averaged precision-recall curve over flattened (N, C) arrays."""
-    if isinstance(probs, torch.Tensor):
-        probs = probs.detach().cpu().numpy()
-    if isinstance(labels, torch.Tensor):
-        labels = labels.detach().cpu().numpy()
-
-    scores = np.asarray(probs).ravel()
-    y_true = np.asarray(labels).ravel().astype(np.int64)
+    scores = _to_numpy(probs).ravel()
+    y_true = _to_numpy(labels).ravel().astype(np.int64)
 
     order = np.argsort(-scores, kind="stable")
     y_true_sorted = y_true[order]
@@ -218,13 +175,8 @@ def micro_average_precision(probs, labels):
 
 
 def reliability_curve(probs, labels, num_bins=10, min_confidence=0.0):
-    if isinstance(probs, torch.Tensor):
-        probs = probs.detach().cpu().numpy()
-    if isinstance(labels, torch.Tensor):
-        labels = labels.detach().cpu().numpy()
-
-    scores = np.asarray(probs).ravel()
-    y_true = np.asarray(labels).ravel().astype(np.int64)
+    scores = _to_numpy(probs).ravel()
+    y_true = _to_numpy(labels).ravel().astype(np.int64)
 
     keep = scores >= min_confidence
     scores = scores[keep]

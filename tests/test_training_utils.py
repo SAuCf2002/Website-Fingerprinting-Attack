@@ -83,6 +83,24 @@ def test_get_train_and_test_loss_standard_single_and_multi_tab():
     assert mt_loss.item() == pytest.approx(expected_mt.item(), abs=1e-6)
 
 
+def test_get_loss_handles_batch_size_one_and_num_aug_exceeding_seq_len():
+    criterion = nn.CrossEntropyLoss()
+    args = SimpleNamespace(num_aug=1, use_label_smoothing=False, label_smoothing=0.0)
+    single_logits = torch.tensor([[1.5, -0.5]])
+    single_label_1d = torch.tensor([0])
+    assert torch.isfinite(get_train_loss(single_logits, single_label_1d, criterion, num_tabs=1, args=args))
+    assert torch.isfinite(get_test_loss(single_logits, single_label_1d, criterion, num_tabs=1))
+
+    # 3D padding_mask branch when num_aug > seq_len should clamp safely
+    torch.manual_seed(0)
+    seq_logits = torch.randn(2, 4, 3)
+    padding_mask = torch.ones(2, 8)
+    labels = torch.tensor([0, 2])
+    args_large_aug = SimpleNamespace(num_aug=10, use_label_smoothing=False, label_smoothing=0.0)
+    loss = get_train_loss(seq_logits, labels, criterion, num_tabs=1, args=args_large_aug, padding_mask=padding_mask)
+    assert torch.isfinite(loss)
+
+
 def test_get_optimizer_weight_decay_exclusions_and_generic_model_support():
     class TinyNet(nn.Module):
         def __init__(self):

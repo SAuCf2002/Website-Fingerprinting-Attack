@@ -71,14 +71,17 @@ class LearningRateScheduler:
             self.warmup_epoch = args.warmup_epoch
         self._compute_lr_schedule()
 
+    def _warmup_lr(self, epoch: int) -> float:
+        warmup_min_lr = self.learning_rate * 0.1
+        return warmup_min_lr + (self.learning_rate - warmup_min_lr) * epoch / self.warmup_epoch
+
     def _compute_lr_schedule(self) -> None:
         self.lr_adjust: dict[int, float] = {}
         if self.lradj == "cosine":
             min_lr = self.learning_rate * 0.01
             for epoch in range(1, self.train_epochs + 1):
                 if epoch <= self.warmup_epoch:
-                    warmup_min_lr = self.learning_rate * 0.1
-                    lr = warmup_min_lr + (self.learning_rate - warmup_min_lr) * epoch / self.warmup_epoch
+                    lr = self._warmup_lr(epoch)
                 else:
                     decay_span = max(self.train_epochs - self.warmup_epoch, 1)
                     progress = (epoch - self.warmup_epoch - 1) / decay_span
@@ -88,8 +91,7 @@ class LearningRateScheduler:
         elif self.lradj == "custom":
             for epoch in range(1, self.train_epochs + 1):
                 if epoch <= self.warmup_epoch:
-                    warmup_min_lr = self.learning_rate * 0.1
-                    lr = warmup_min_lr + (self.learning_rate - warmup_min_lr) * epoch / self.warmup_epoch
+                    lr = self._warmup_lr(epoch)
                 elif epoch <= 30 + self.warmup_epoch:
                     lr = self.learning_rate
                 elif epoch <= 60 + self.warmup_epoch:

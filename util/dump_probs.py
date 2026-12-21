@@ -1,4 +1,4 @@
-"""Export predicted probabilities and ground-truth labels to compressed .npz files."""
+"""Export predicted probabilities and ground-truth labels to .npz files."""
 from __future__ import annotations
 
 import os

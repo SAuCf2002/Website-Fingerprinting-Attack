@@ -11,6 +11,7 @@ def get_setting(args: Any, ii: int) -> str:
         attention = "attn1-1_prefix" if pools == "1,1" else "attn16-4_global"
         if getattr(args, "count_pre_ln", False):
             attention += "_preln"
+        # Preserve legacy architecture tag for existing CountMambaCNN checkpoint directory parity.
         return (
             f"{args.model}_{args.dataset_id}_{args.description}"
             f"_m3siso_on1_rf1_cs64_stem8_b2x2_{attention}"

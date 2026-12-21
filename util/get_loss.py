@@ -57,21 +57,22 @@ def get_train_loss(
         batch_size, seq_len, num_classes = outputs.shape
         if padding_mask is None:
             raise ValueError("3D temporal logits require padding_mask or feature_mask.")
+        count = min(int(args.num_aug), seq_len)
         mask_down = F.adaptive_avg_pool1d(padding_mask.float().unsqueeze(1), seq_len).squeeze(1)
         noise = torch.rand(batch_size, seq_len, device=outputs.device) + (1.0 - mask_down) * 2.0
-        index_keep = torch.argsort(noise, dim=1)[:, : args.num_aug]
+        index_keep = torch.argsort(noise, dim=1)[:, :count]
         outs_masked = torch.gather(
             outputs,
             dim=1,
             index=index_keep.unsqueeze(-1).expand(-1, -1, num_classes),
         )
-        label_rep = label.reshape(batch_size, 1).expand(batch_size, args.num_aug)
+        label_rep = label.reshape(batch_size, 1).expand(batch_size, count)
         return criterion(
             outs_masked.contiguous().view(-1, num_classes).float(),
             label_rep.contiguous().view(-1).long(),
         )
 
-    return criterion(outputs.float(), label.long().squeeze(-1))
+    return criterion(outputs.float(), label.long().reshape(-1))
 
 
 def get_test_loss(
@@ -82,4 +83,4 @@ def get_test_loss(
 ) -> torch.Tensor:
     if num_tabs > 1:
         return criterion(output, label.float().to(output.device))
-    return criterion(output, label.long().squeeze(-1).to(output.device))
+    return criterion(output, label.long().reshape(-1).to(output.device))

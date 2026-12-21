@@ -18,6 +18,23 @@ def _get_checkpoint_size_mb(args: Any, setting: str) -> float | None:
     return None
 
 
+def _format_metric_lines(num_tabs: int, metrics: dict[str, float], decimals: int) -> list[str]:
+    fmt = f".{decimals}f"
+    if num_tabs > 1:
+        return [
+            f"P@{num_tabs}:      {metrics['p@num_tabs']:{fmt}}",
+            f"AP@{num_tabs}:     {metrics['ap@num_tabs']:{fmt}}",
+        ]
+    return [
+        f"Accuracy:  {metrics['accuracy']:{fmt}}",
+        f"Recall:    {metrics['recall']:{fmt}}",
+        f"Precision: {metrics['precision']:{fmt}}",
+        f"F1:        {metrics['f1']:{fmt}}",
+        f"TPR:       {metrics['tpr']:{fmt}}",
+        f"FPR:       {metrics['fpr']:{fmt}}",
+    ]
+
+
 def print_result(
     num_tabs: int,
     metrics: dict[str, float],
@@ -25,16 +42,8 @@ def print_result(
     setting: str,
     args: Any,
 ) -> None:
-    if num_tabs > 1:
-        print(f"[Result] P@{num_tabs}:      {metrics['p@num_tabs']:.4f}")
-        print(f"[Result] AP@{num_tabs}:     {metrics['ap@num_tabs']:.4f}")
-    else:
-        print(f"[Result] Accuracy:  {metrics['accuracy']:.4f}")
-        print(f"[Result] Recall:    {metrics['recall']:.4f}")
-        print(f"[Result] Precision: {metrics['precision']:.4f}")
-        print(f"[Result] F1:        {metrics['f1']:.4f}")
-        print(f"[Result] TPR:       {metrics['tpr']:.4f}")
-        print(f"[Result] FPR:       {metrics['fpr']:.4f}")
+    for line in _format_metric_lines(num_tabs, metrics, decimals=4):
+        print(f"[Result] {line}")
     print(f"[Result] Parameters: {sum(p.numel() for p in model.parameters())}")
     size = _get_checkpoint_size_mb(args, setting)
     print(f"[Result] Checkpoint Size: {size:.2f}MB" if size is not None else "[Result] Checkpoint Size: N/A")
@@ -68,16 +77,8 @@ def write_result(
         handle.write(f"Train Loss: {train_loss:.6f}\n")
         handle.write(f"Vali Loss:  {vali_loss:.6f}\n")
         handle.write(f"Test Loss:  {metrics['total_loss']:.6f}\n")
-        if num_tabs > 1:
-            handle.write(f"P@{num_tabs}:      {metrics['p@num_tabs']:.6f}\n")
-            handle.write(f"AP@{num_tabs}:     {metrics['ap@num_tabs']:.6f}\n")
-        else:
-            handle.write(f"Accuracy:  {metrics['accuracy']:.6f}\n")
-            handle.write(f"Recall:    {metrics['recall']:.6f}\n")
-            handle.write(f"Precision: {metrics['precision']:.6f}\n")
-            handle.write(f"F1:        {metrics['f1']:.6f}\n")
-            handle.write(f"TPR:       {metrics['tpr']:.6f}\n")
-            handle.write(f"FPR:       {metrics['fpr']:.6f}\n")
+        for line in _format_metric_lines(num_tabs, metrics, decimals=6):
+            handle.write(f"{line}\n")
         if total_train_time is not None:
             hours = int(total_train_time // 3600)
             minutes = int((total_train_time % 3600) // 60)
