@@ -1,10 +1,11 @@
-"""可选轻量模型钩子适配器：统一收口特殊模型扩展与默认分类损失回退。
+"""可选轻量模型钩子适配器与默认分类损失（ClassificationLoss）。
 
 设计说明：
-- 默认路径委托给模型无关的 `util.loss.ClassificationLoss`；
+- 默认路径使用内置的模型无关 `ClassificationLoss`（单标签 CrossEntropyLoss / 多标签 MultiLabelSoftMarginLoss）；
+- 训练期按需应用 `label_smoothing`，验证/测试期始终计算无平滑标准损失；
 - 当模型实现了可选钩子（`compute_train_loss`、`compute_eval_loss`、`predict_logits`、
-  `prepare_eval`）时，由本模块统一分发，承接 CountMamba* 3D K50 监督、Holmes 原型余弦分类、
-  STMWF 双头 BCE 与类别切片等特殊训练/评估配方。
+  `prepare_eval`）时，由 `ModelHooks` 统一分发，承接 CountMamba* 3D K50 监督、
+  Holmes 原型余弦分类、STMWF 双头 BCE 与类别切片等特殊训练/评估配方。
 """
 from __future__ import annotations
 
@@ -15,7 +16,90 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from util.loss import ClassificationLoss
+
+class ClassificationLoss:
+    """单标签与多标签通用分类损失模块（一次配置，训练/评估复用）。
+
+    使用时机：
+        作为 `ModelHooks` 的默认分类损失实现，在引擎初始化阶段按当前数据集的
+        `num_tabs` 与 `label_smoothing` 实例化一次。
+    """
+
+    def __init__(self, num_tabs: int = 1, label_smoothing: float = 0.0) -> None:
+        """初始化分类损失模块并预构建训练/评估使用的底层 PyTorch 准则。
+
+        参数：
+            num_tabs (int): 标签页数量；`1` 表示单标签多分类，`> 1` 表示多标签分类。必须 >= 1。
+            label_smoothing (float): 仅在训练期生效的标签平滑系数，范围 `[0.0, 1.0)`，默认 `0.0`。
+
+        返回：
+            None: 若 `num_tabs < 1` 或 `label_smoothing` 不在 `[0.0, 1.0)` 内，抛出 `ValueError`。
+        """
+        if num_tabs < 1:
+            raise ValueError(f"num_tabs must be >= 1, got {num_tabs}.")
+        if not (0.0 <= label_smoothing < 1.0):
+            raise ValueError(f"label_smoothing must be in [0.0, 1.0), got {label_smoothing}.")
+
+        self.num_tabs = num_tabs
+        self.label_smoothing = float(label_smoothing)
+
+        if self.is_multitab:
+            # MultiLabelSoftMarginLoss 不内置 label_smoothing，训练期通过目标向 0.5 线性插值实现平滑
+            self._train_criterion: nn.Module = nn.MultiLabelSoftMarginLoss()
+            self._eval_criterion: nn.Module = self._train_criterion
+        else:
+            # 单标签训练期按配置启用 label_smoothing，评估期始终使用无平滑 CrossEntropyLoss 以便跨实验对比
+            self._train_criterion = nn.CrossEntropyLoss(label_smoothing=self.label_smoothing)
+            self._eval_criterion = nn.CrossEntropyLoss()
+
+    @property
+    def is_multitab(self) -> bool:
+        """判断当前配置是否为多标签任务（`num_tabs > 1`）。"""
+        return self.num_tabs > 1
+
+    def train_loss(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """计算单个训练批次的标量损失（按配置启用 `label_smoothing`）。
+
+        使用时机：
+            训练主循环每次前向传播得到 2D logits `(B, C)` 且模型未定义自定义钩子时调用。
+
+        参数：
+            outputs (torch.Tensor): 模型输出 logits，形状 `(B, C)`。
+            labels (torch.Tensor): 真实标签；单标签为 `(B,)` 或 `(B, 1)` 类别索引，
+                多标签为 `(B, C)` 二值矩阵。若与 `outputs` 不在同一设备会自动迁移。
+
+        返回：
+            torch.Tensor: 可反向传播的标量训练损失张量。
+        """
+        logits = outputs.float()
+        target = labels.to(outputs.device)
+        if self.is_multitab:
+            target_float = target.float()
+            if self.label_smoothing > 0.0:
+                # 将二值目标 0/1 向 0.5 收缩：y_smooth = y * (1 - eps) + 0.5 * eps
+                target_float = target_float * (1.0 - self.label_smoothing) + 0.5 * self.label_smoothing
+            return self._train_criterion(logits, target_float)
+        # 使用 reshape(-1) 而非 squeeze(-1)，确保 batch_size == 1 时 (1,) 标签不会被压成 0 维标量
+        return self._train_criterion(logits, target.long().reshape(-1))
+
+    def eval_loss(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """计算单个验证或测试批次的标量损失（始终无标签平滑）。
+
+        使用时机：
+            验证与测试循环每个批次前向传播后且模型未定义自定义钩子时调用。
+
+        参数：
+            outputs (torch.Tensor): 模型在 eval 模式下输出的 logits，形状 `(B, C)`。
+            labels (torch.Tensor): 真实标签；单标签为 `(B,)` 或 `(B, 1)`，多标签为 `(B, C)`。
+
+        返回：
+            torch.Tensor: 当前批次的无平滑标量评估损失张量。
+        """
+        logits = outputs.float()
+        target = labels.to(outputs.device)
+        if self.is_multitab:
+            return self._eval_criterion(logits, target.float())
+        return self._eval_criterion(logits, target.long().reshape(-1))
 
 
 class ModelHooks:
@@ -31,14 +115,14 @@ class ModelHooks:
         model: nn.Module,
         *,
         num_tabs: int,
-        label_smoothing: float,
+        label_smoothing: float = 0.0,
     ) -> None:
         """初始化模型钩子适配器与默认分类损失模块。
 
         参数：
             model (nn.Module): 待运行的 PyTorch 模型实例。
             num_tabs (int): 标签页数量（1 为单标签，>1 为多标签）。
-            label_smoothing (float): 默认训练损失的标签平滑系数。
+            label_smoothing (float): 默认训练损失的标签平滑系数，纯评估模式默认为 0.0。
 
         返回：
             None

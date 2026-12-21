@@ -12,14 +12,14 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from data_provider.factory import DATASET_REGISTRY
-from engine import Engine, EngineConfig
+from data_provider import DATASET_REGISTRY
+from engine import Engine, EngineConfig, TrainConfig
 from model import REGISTERED_MODELS
 from util.cli import str2bool
+from util.metrics import EvalMetrics
 from util.paths import ProjectPaths, resolve_project_paths
 from util.runtime import resolve_device, set_seed
-from util.setting import get_setting
-from util.tee import output_redirection, restore_output
+from util.workspace import RunWorkspace
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,34 +126,40 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
         else paths.data_root / args.dataset_id
     )
     dump_probs_path = Path(args.dump_probs_path).expanduser() if args.dump_probs_path else None
+    train_config = (
+        TrainConfig(
+            train_epochs=args.train_epochs,
+            learning_rate=args.learning_rate,
+            weight_decay=args.weight_decay,
+            optimizer=args.optimizer,
+            lradj=args.lradj,
+            warmup_epoch=args.warmup_epoch,
+            skip_warmup=args.skip_warmup,
+            patience=args.patience,
+            early_stop_mode=args.early_stop_mode,
+            label_smoothing=args.label_smoothing,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            grad_clip_norm=args.grad_clip_norm,
+            shuffle_val=args.shuffle_val,
+            max_samples=args.max_samples,
+        )
+        if args.is_training
+        else None
+    )
     return EngineConfig(
         model=args.model,
         dataset_root=dataset_root,
         data_type=args.data,
-        is_training=args.is_training,
         device=args.device,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
-        shuffle_val=args.shuffle_val,
-        max_samples=args.max_samples,
-        train_epochs=args.train_epochs,
-        learning_rate=args.learning_rate,
-        weight_decay=args.weight_decay,
-        optimizer=args.optimizer,
-        lradj=args.lradj,
-        warmup_epoch=args.warmup_epoch,
-        skip_warmup=args.skip_warmup,
-        patience=args.patience,
-        early_stop_mode=args.early_stop_mode,
-        label_smoothing=args.label_smoothing,
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
-        grad_clip_norm=args.grad_clip_norm,
         use_amp=args.use_amp,
         dump_probs_path=dump_probs_path,
+        train=train_config,
     )
 
 
-def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
+def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
     """统一 CLI 主入口：解析参数、配置设备与路径，并按迭代执行训练/测试闭环。
 
     使用时机：
@@ -163,27 +169,28 @@ def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
         argv (Sequence[str] | None): 可选命令行参数列表；为 None 时从 `sys.argv[1:]` 读取。
 
     返回：
-        list[dict[str, float]]: 每次迭代在测试集上获得的指标字典列表。
+        list[EvalMetrics]: 每次迭代在测试集上获得的不可变指标值对象列表（兼容只读字典访问）。
     """
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    device = resolve_device(args.device, configure_cuda=True)
+    # 提前校验设备可用性以便在创建工作区前快速失败；CUDA TF32/cuDNN 配置由 Engine 统一执行
+    use_cuda = resolve_device(args.device).type == "cuda"
     paths = resolve_project_paths(
         data_root=args.data_root,
         checkpoint_root=args.checkpoint_root,
         output_root=args.output_root,
     )
     config = _build_engine_config(args, paths)
-    use_cuda = device.type == "cuda"
 
-    all_results: list[dict[str, float]] = []
+    all_results: list[EvalMetrics] = []
     for itr_idx in range(args.itr_start, args.itr_start + args.itr):
         # 使用加法偏移 seed + itr_idx，避免 itr_idx=0 时所有基础种子都退化为 0
         itr_seed = args.seed + itr_idx
         set_seed(itr_seed, use_cuda=use_cuda)
 
-        setting = get_setting(
+        workspace = RunWorkspace.from_params(
+            paths,
             model=args.model,
             dataset_id=args.dataset_id,
             description=args.description,
@@ -193,25 +200,19 @@ def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
             label_smoothing=args.label_smoothing,
         )
 
-        try:
-            if args.redirect_output_to_checkpoint:
-                output_redirection(paths.checkpoint_root / setting / "process.txt")
-
+        with workspace.capture_logs(enabled=args.redirect_output_to_checkpoint):
             # 按 #10 架构清理约定：在日志重定向后内联打印排序后的参数键值对用于运行留痕
-            print(f"[Config] Experiment setting={setting}, seed={itr_seed}")
+            print(f"[Config] Experiment setting={workspace.setting}, seed={itr_seed}")
             for key, value in sorted(vars(args).items()):
                 print(f"  {key}: {value}")
 
-            with Engine(config, paths) as engine:
+            with Engine(config) as engine:
                 metrics = engine.run(
-                    setting,
+                    workspace,
                     pretrained_model=args.pretrained_model,
                     use_pretrained=args.use_pretrained,
                 )
                 all_results.append(metrics)
-        finally:
-            if args.redirect_output_to_checkpoint:
-                restore_output()
 
     return all_results
 

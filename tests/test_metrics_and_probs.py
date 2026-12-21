@@ -1,15 +1,17 @@
-"""Contract tests for evaluation metrics (util.metrics) and probability export (util.probs)."""
+"""Contract tests for unified evaluation semantics (util.metrics: EvalMetrics, PR curves, dump_probs)."""
 import numpy as np
 import pytest
 import torch
 
 from util.metrics import (
+    EvalMetrics,
     classification_metrics,
+    dump_probs,
     get_metrics,
     micro_average_precision,
     micro_pr_curve,
+    primary_metric_name,
 )
-from util.probs import dump_probs
 
 
 def test_single_label_metrics_match_hand_worked_example():
@@ -62,15 +64,28 @@ def test_get_metrics_dispatches_single_and_multi_tab():
     preds = logits.softmax(dim=1).argmax(dim=1).numpy()
     expected = classification_metrics(preds, labels.flatten().numpy(), 1.234, 4)
     # num_classes defaults to outputs.shape[1]
-    assert get_metrics(logits, labels, 1.234, num_tabs=1) == expected
+    single_metrics = get_metrics(logits, labels, 1.234, num_tabs=1)
+    assert isinstance(single_metrics, EvalMetrics)
+    assert single_metrics.as_dict() == expected
+    assert single_metrics.primary_metric_name == "F1"
+    assert single_metrics.primary_score == pytest.approx(expected["f1"])
+    assert single_metrics["f1"] == pytest.approx(expected["f1"])
+    assert any(line.startswith("F1:") for line in single_metrics.format_lines(decimals=4))
+    assert primary_metric_name(1) == "F1"
 
     # Multi-tab worked example: 2 samples, 3 classes, top-2 exact matches
     mt_logits = torch.tensor([[3.0, 2.0, 0.1], [0.1, 3.0, 2.0]])
     mt_labels = torch.tensor([[1, 1, 0], [0, 1, 1]])
     mt_metrics = get_metrics(mt_logits, mt_labels, 0.5, num_tabs=2)
+    assert isinstance(mt_metrics, EvalMetrics)
+    assert mt_metrics.is_multitab
+    assert mt_metrics.primary_metric_name == "AP@2"
+    assert mt_metrics.primary_score == pytest.approx(100.0)
     assert mt_metrics["total_loss"] == pytest.approx(0.5)
     assert mt_metrics["p@num_tabs"] == pytest.approx(100.0)
     assert mt_metrics["ap@num_tabs"] == pytest.approx(100.0)
+    assert mt_metrics.format_lines(decimals=2) == ["P@2:      100.00", "AP@2:     100.00"]
+    assert primary_metric_name(2) == "AP@2"
 
 
 def test_pr_curve_and_average_precision():

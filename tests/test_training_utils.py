@@ -3,14 +3,11 @@ import pytest
 import torch
 import torch.nn as nn
 
+from engine.hooks import ClassificationLoss
+from engine.optimizer import get_optimizer
+from engine.scheduler import EarlyStopping, LearningRateScheduler
 from util.cli import str2bool
-from util.loss import ClassificationLoss
-from util.optimizer import get_optimizer
-from util.report import RunSummary, parse_best_metric, write_result
 from util.runtime import resolve_device, set_seed
-from util.scheduler import EarlyStopping, LearningRateScheduler
-from util.setting import get_setting
-from util.tee import TeeOutput, output_redirection, restore_output
 
 
 def test_classification_loss_single_tab_train_smoothing_and_unsmoothed_eval():
@@ -156,106 +153,12 @@ def test_lr_scheduler_cosine_constant_and_validation():
         LearningRateScheduler(lradj="custom", train_epochs=10, learning_rate=1e-3)
 
 
-def test_get_setting_formats_generic_and_optional_tags():
-    assert (
-        get_setting(
-            model="STMWF",
-            dataset_id="DF95",
-            description="undefended",
-            label_smoothing=0.0,
-            weight_decay=0.0,
-            itr=1,
-            itr_idx=0,
-        )
-        == "STMWF_DF95_undefended_ls0.0_wd0.0_it1_0"
-    )
-
-    assert (
-        get_setting(
-            model="Holmes",
-            dataset_id="DF95",
-            description="undefended",
-            weight_decay=0.0,
-            itr=1,
-            itr_idx=0,
-        )
-        == "Holmes_DF95_undefended_wd0.0_it1_0"
-    )
-
-    assert (
-        get_setting(
-            model="CountMambaCNN",
-            dataset_id="ATOM18",
-            description="undefended",
-            label_smoothing=0.05,
-            weight_decay=0.05,
-            itr=1,
-            itr_idx=0,
-            extra_tags=("attn16-4", "preln"),
-        )
-        == "CountMambaCNN_ATOM18_undefended_attn16-4_preln_ls0.05_wd0.05_it1_0"
-    )
-
-
 def test_str2bool_parses_truthy_falsy_and_rejects_invalid():
     assert str2bool("true") is True
     assert str2bool("0") is False
     assert str2bool(True) is True
     with pytest.raises(ValueError):
         str2bool("maybe")
-
-
-def test_output_redirection_mirrors_to_file_and_restores(tmp_path):
-    log_path = tmp_path / "logs" / "process.txt"
-    try:
-        output_redirection(log_path)
-        written = print("hello-tee-check")
-        assert written is None
-        assert isinstance(__import__("sys").stdout, TeeOutput)
-        assert __import__("sys").stdout.write("abc") == 3
-    finally:
-        restore_output()
-
-    content = log_path.read_text(encoding="utf-8")
-    assert "hello-tee-check" in content
-    assert "abc" in content
-
-
-def test_result_write_and_parse_best_metric_roundtrip(tmp_path):
-    single_summary = RunSummary(
-        setting="DF_DF95_undefended_ls0.0_wd0.0_it1_0",
-        num_tabs=1,
-        metrics={
-            "total_loss": 0.12,
-            "accuracy": 0.95,
-            "recall": 0.94,
-            "precision": 0.96,
-            "f1": 0.948125,
-            "tpr": 0.94,
-            "fpr": 0.001,
-        },
-        num_params=12345,
-        train_loss=0.10,
-        vali_loss=0.11,
-        total_train_time=125.0,
-        train_epochs=5,
-    )
-    single_report = tmp_path / "single" / "test_results.txt"
-    global_summary = tmp_path / "results" / "summary.txt"
-    write_result(single_summary, single_report, summary_path=global_summary)
-    assert parse_best_metric(single_report, num_tabs=1) == pytest.approx(0.948125)
-    assert "DF_DF95_undefended_ls0.0_wd0.0_it1_0" in global_summary.read_text(encoding="utf-8")
-
-    multi_summary = RunSummary(
-        setting="RF_MT3_undefended_ls0.0_wd0.0_it1_0",
-        num_tabs=3,
-        metrics={"total_loss": 0.30, "p@num_tabs": 82.5, "ap@num_tabs": 79.125},
-        num_params=54321,
-    )
-    multi_report = tmp_path / "multi" / "test_results.txt"
-    write_result(multi_summary, multi_report, summary_path=global_summary)
-    assert parse_best_metric(multi_report, num_tabs=3) == pytest.approx(79.125)
-    assert parse_best_metric(tmp_path / "missing.txt", num_tabs=1) is None
 
 
 def test_runtime_set_seed_and_resolve_device() -> None:

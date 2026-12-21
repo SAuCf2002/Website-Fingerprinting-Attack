@@ -6,25 +6,22 @@ import os
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
 
-from data_provider.dataset import DatasetMetadata, FeatureDataset, normalize_split_flag
-from data_provider.factory import create_dataloader
-from engine.config import EngineConfig, build_model, resolve_device
+from data_provider import DatasetMetadata, FeatureDataBundle
+from engine.config import EngineConfig, build_model
 from engine.eval_loop import EvalResult, run_eval_loop
 from engine.hooks import ModelHooks
 from engine.train_loop import TrainStats, run_train_loop
-from util.checkpoint import resolve_checkpoint
-from util.paths import ProjectPaths
-from util.probs import dump_probs
-from util.report import RunSummary, print_result, write_result
+from util.metrics import EvalMetrics, dump_probs
+from util.runtime import resolve_device
+from util.workspace import RunSummary, RunWorkspace
 
 
 class Engine:
     """统一网站指纹训练与评估引擎（`engine/` 对外核心深模块）。
 
     使用时机：
-        生产入口 `run.py` 通过 `with Engine(config, paths) as engine: engine.run(...)`
+        生产入口 `run.py` 通过 `with Engine(config) as engine: engine.run(workspace, ...)`
         一站式完成权重解析、加载、可选训练与测试报告输出；单元测试或专用脚本也可直接调用
         `train()`、`validate()` 与 `test()`。
     """
@@ -32,7 +29,6 @@ class Engine:
     def __init__(
         self,
         config: EngineConfig,
-        paths: ProjectPaths,
         *,
         model_factory: Callable[[DatasetMetadata], nn.Module] | None = None,
     ) -> None:
@@ -40,139 +36,87 @@ class Engine:
 
         参数：
             config (EngineConfig): 不可变引擎配置。
-            paths (ProjectPaths): 由 `util.paths.resolve_project_paths` 解析的项目三大根目录。
             model_factory (Callable[[DatasetMetadata], nn.Module] | None): 可选模型构造回调
                 （主要用于单元测试注入自定义钩子模型；为 None 时通过模型注册表 `build_model` 构造）。
 
         返回：
             None
         """
-        if config.gradient_accumulation_steps < 1:
-            raise ValueError(
-                f"gradient_accumulation_steps must be >= 1, got {config.gradient_accumulation_steps}."
-            )
         self.config = config
-        self.paths = paths
-        self.device = resolve_device(config.device)
-        self._pin_memory = self.device.type == "cuda"
-
-        self.train_data: FeatureDataset | None = None
-        self.train_loader: DataLoader | None = None
-        self.vali_data: FeatureDataset | None = None
-        self.vali_loader: DataLoader | None = None
-        self.test_data: FeatureDataset
-        self.test_loader: DataLoader
-
-        # 训练模式打开 TRAIN/VAL/TEST；纯评估模式仅打开 TEST，不再为了推断维度被迫加载 TRAIN
-        if config.is_training:
-            self.train_data, self.train_loader = self._open_split("TRAIN")
-            self.vali_data, self.vali_loader = self._open_split("VAL", shuffle=config.shuffle_val)
-        self.test_data, self.test_loader = self._open_split("TEST", shuffle=False)
-
-        self.metadata: DatasetMetadata = (
-            self.train_data.metadata if self.train_data is not None else self.test_data.metadata
+        self.device = resolve_device(config.device, configure_cuda=True)
+        train_cfg = config.train
+        self._data = FeatureDataBundle(
+            root_path=config.dataset_root,
+            data_type=config.data_type,
+            batch_size=config.batch_size,
+            num_workers=config.num_workers,
+            pin_memory=self.device.type == "cuda",
+            include_train=train_cfg is not None,
+            shuffle_val=False if train_cfg is None else train_cfg.shuffle_val,
+            val_max_samples=None if train_cfg is None else train_cfg.max_samples,
         )
-        model = (
-            model_factory(self.metadata)
-            if model_factory is not None
-            else build_model(config.model, self.metadata)
-        )
-        self.model: nn.Module = model.to(self.device)
-        self._hooks = ModelHooks(
-            self.model,
-            num_tabs=self.metadata.num_tabs,
-            label_smoothing=config.label_smoothing,
-        )
+        self.metadata: DatasetMetadata = self._data.metadata
+        try:
+            model = (
+                model_factory(self.metadata)
+                if model_factory is not None
+                else build_model(config.model, self.metadata)
+            )
+            self.model: nn.Module = model.to(self.device)
+            self._hooks = ModelHooks(
+                self.model,
+                num_tabs=self.metadata.num_tabs,
+                label_smoothing=0.0 if train_cfg is None else train_cfg.label_smoothing,
+            )
+        except Exception:
+            # 模型构造或设备迁移失败时立即释放已打开的只读 HDF5 句柄
+            self._data.close()
+            raise
         self._train_stats: TrainStats | None = None
-
-    def _open_split(
-        self,
-        flag: str,
-        *,
-        shuffle: bool | None = None,
-    ) -> tuple[FeatureDataset, DataLoader]:
-        """按当前引擎配置打开指定数据划分的只读数据集与 DataLoader。
-
-        使用时机：
-            内部辅助函数，由 `__init__` 与 `_get_or_open_train_loader` 调用。
-
-        参数：
-            flag (str): 数据划分名称（`'TRAIN'`、`'VAL'`、`'TEST'`）。
-            shuffle (bool | None): 是否打乱；为 None 时遵循工厂默认策略。
-
-        返回：
-            tuple[FeatureDataset, DataLoader]: 对应划分的数据集与加载器。
-        """
-        max_samples = self.config.max_samples if normalize_split_flag(flag) == "VALID" else None
-        return create_dataloader(
-            root_path=self.config.dataset_root,
-            flag=flag,
-            batch_size=self.config.batch_size,
-            data_type=self.config.data_type,
-            num_workers=self.config.num_workers,
-            shuffle=shuffle,
-            max_samples=max_samples,
-            pin_memory=self._pin_memory,
-        )
-
-    def _get_or_open_train_loader(self) -> DataLoader:
-        """按需返回训练集 DataLoader（纯评估模式下仅在模型声明 `prepare_eval` 时延迟打开）。
-
-        使用时机：
-            作为 `train_loader_provider` 回调传给 `run_eval_loop`。
-
-        参数：
-            无
-
-        返回：
-            DataLoader: 可用于构建类别原型（如 Holmes）的训练集加载器。
-        """
-        if self.train_loader is None:
-            self.train_data, self.train_loader = self._open_split("TRAIN", shuffle=False)
-        return self.train_loader
 
     def run(
         self,
-        setting: str,
+        workspace: RunWorkspace,
         *,
         pretrained_model: str | os.PathLike[str] | None = None,
         use_pretrained: bool = False,
-    ) -> dict[str, float]:
+    ) -> EvalMetrics:
         """一站式执行完整实验流程：解析与加载权重、按需训练、测试评估与显存清理。
 
         使用时机：
-            生产 CLI 入口 `run.py` 的唯一调用接缝，将 checkpoint 加载完全收口在 `engine/` 内部。
+            生产 CLI 入口 `run.py` 的唯一调用接缝，通过 `RunWorkspace` 隔离所有产物目录读写。
 
         参数：
-            setting (str): 由 `util.setting.get_setting` 生成的实验唯一目录名。
+            workspace (RunWorkspace): 本次迭代的隔离产物工作区。
             pretrained_model (str | os.PathLike[str] | None): 可选外部预训练权重路径。
-            use_pretrained (bool): 训练模式下是否尝试从当前 `setting` 目录续训。
+            use_pretrained (bool): 训练模式下是否尝试从当前工作区续训。
 
         返回：
-            dict[str, float]: 最终测试集评估指标字典。
+            EvalMetrics: 最终测试集强类型评估指标值对象（兼容只读字典访问）。
         """
-        state_dict, pretrained_best_score, checkpoint_path = resolve_checkpoint(
-            self.paths.checkpoint_root,
-            setting,
+        resolution = workspace.resolve_checkpoint(
             is_training=self.config.is_training,
             pretrained_model=pretrained_model,
             use_pretrained=use_pretrained,
             num_tabs=self.metadata.num_tabs,
             map_location=self.device,
         )
-        if state_dict is not None:
-            self.model.load_state_dict(state_dict, strict=True)
+        if resolution.state_dict is not None:
+            self.model.load_state_dict(resolution.state_dict, strict=True)
 
         if self.config.is_training:
             print("========== Start Training ==========")
             self.train(
-                setting,
-                checkpoint_path=checkpoint_path,
-                pretrained_best_score=pretrained_best_score,
+                workspace,
+                pretrained_best_score=resolution.best_score,
             )
+            reported_checkpoint = resolution.save_path
+        else:
+            # 纯评估模式按实际加载的权重文件统计体积（例如外部 pretrained_model）
+            reported_checkpoint = resolution.loaded_path
 
         print("========== Start Testing ==========")
-        metrics = self.test(setting, checkpoint_path=checkpoint_path)
+        metrics = self.test(workspace, checkpoint_file=reported_checkpoint)
 
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -180,9 +124,8 @@ class Engine:
 
     def train(
         self,
-        setting: str,
+        workspace: RunWorkspace,
         *,
-        checkpoint_path: str | os.PathLike[str],
         pretrained_best_score: float | None = None,
     ) -> nn.Module:
         """执行训练主循环并记录不可变 `TrainStats`，结束时重载验证集最优权重。
@@ -191,26 +134,30 @@ class Engine:
             由 `run()` 在训练模式下调用，或由细粒度测试直接调用。
 
         参数：
-            setting (str): 当前实验目录名。
-            checkpoint_path (str | os.PathLike[str]): 最佳权重保存路径（`.pth`）。
+            workspace (RunWorkspace): 本次迭代的隔离产物工作区（提供 `setting` 与 `checkpoint_path`）。
             pretrained_best_score (float | None): 可选续训历史最佳指标。
 
         返回：
             nn.Module: 已加载验证集最优权重的模型实例。
         """
-        if self.train_loader is None or self.vali_loader is None:
-            raise RuntimeError("train() requires is_training=True with TRAIN and VAL dataloaders.")
+        train_cfg = self.config.train
+        train_loader = self._data.train_loader
+        val_loader = self._data.val_loader
+        if train_cfg is None or train_loader is None or val_loader is None:
+            raise RuntimeError("train() requires EngineConfig.train with TRAIN and VAL dataloaders.")
 
         self._train_stats = run_train_loop(
             model=self.model,
-            train_loader=self.train_loader,
+            train_loader=train_loader,
             validate_fn=self._evaluate_val,
-            config=self.config,
+            train_config=train_cfg,
+            batch_size=self.config.batch_size,
+            use_amp=self.config.use_amp,
             metadata=self.metadata,
             device=self.device,
             hooks=self._hooks,
-            setting=setting,
-            checkpoint_path=checkpoint_path,
+            setting=workspace.setting,
+            checkpoint_path=workspace.checkpoint_path,
             pretrained_best_score=pretrained_best_score,
         )
         return self.model
@@ -227,20 +174,21 @@ class Engine:
         返回：
             EvalResult: 验证集评估结果快照。
         """
-        if self.vali_loader is None:
+        val_loader = self._data.val_loader
+        if val_loader is None:
             raise RuntimeError("validate() requires a VAL dataloader (is_training=True).")
         return run_eval_loop(
             model=self.model,
-            loader=self.vali_loader,
+            loader=val_loader,
             device=self.device,
             hooks=self._hooks,
             metadata=self.metadata,
             use_amp=self.config.use_amp,
-            train_loader_provider=self._get_or_open_train_loader,
+            train_loader_provider=self._data.get_or_open_eval_train_loader,
         )
 
-    def validate(self) -> dict[str, float]:
-        """在验证集上评估当前模型并返回统一指标字典。
+    def validate(self) -> EvalMetrics:
+        """在验证集上评估当前模型并返回不可变 `EvalMetrics`。
 
         使用时机：
             外部脚本或测试需要单独评估验证集指标时调用。
@@ -249,36 +197,36 @@ class Engine:
             无
 
         返回：
-            dict[str, float]: 由 `util.metrics.get_metrics` 返回的评估指标字典。
+            EvalMetrics: 由 `util.metrics.get_metrics` 返回的强类型评估指标对象。
         """
         return self._evaluate_val().metrics
 
     def test(
         self,
-        setting: str,
+        workspace: RunWorkspace,
         *,
-        checkpoint_path: str | os.PathLike[str] | None = None,
-    ) -> dict[str, float]:
-        """在测试集上评估模型、可选导出概率分布，并打印与持久化标准评估报告。
+        checkpoint_file: str | os.PathLike[str] | None = None,
+    ) -> EvalMetrics:
+        """在测试集上评估模型、可选导出概率分布，并委托工作区打印与持久化评估报告。
 
         使用时机：
             由 `run()` 或细粒度测试调用。
 
         参数：
-            setting (str): 当前实验目录名，用于定位报告输出路径。
-            checkpoint_path (str | os.PathLike[str] | None): 可选权重路径，仅用于记录文件体积。
+            workspace (RunWorkspace): 本次迭代的隔离产物工作区。
+            checkpoint_file (str | os.PathLike[str] | None): 可选实际评估权重路径，仅用于记录文件体积。
 
         返回：
-            dict[str, float]: 测试集评估指标字典。
+            EvalMetrics: 测试集强类型评估指标对象。
         """
         eval_result = run_eval_loop(
             model=self.model,
-            loader=self.test_loader,
+            loader=self._data.test_loader,
             device=self.device,
             hooks=self._hooks,
             metadata=self.metadata,
             use_amp=self.config.use_amp,
-            train_loader_provider=self._get_or_open_train_loader,
+            train_loader_provider=self._data.get_or_open_eval_train_loader,
         )
 
         if self.config.dump_probs_path is not None:
@@ -292,21 +240,16 @@ class Engine:
         num_params = sum(param.numel() for param in self.model.parameters())
         stats = self._train_stats
         summary = RunSummary(
-            setting=setting,
-            num_tabs=self.metadata.num_tabs,
+            setting=workspace.setting,
             metrics=eval_result.metrics,
             num_params=num_params,
             train_loss=None if stats is None else stats.last_train_loss,
             vali_loss=None if stats is None else stats.last_vali_loss,
             total_train_time=None if stats is None else stats.total_train_time,
             train_epochs=None if stats is None else stats.completed_epochs,
-            checkpoint_file=checkpoint_path,
+            checkpoint_file=checkpoint_file,
         )
-        print_result(summary)
-
-        report_path = self.paths.checkpoint_root / setting / "test_results.txt"
-        summary_path = self.paths.output_root / setting / "result_classification.txt"
-        write_result(summary, report_path, summary_path)
+        workspace.record_result(summary)
         return eval_result.metrics
 
     def close(self) -> None:
@@ -321,9 +264,7 @@ class Engine:
         返回：
             None
         """
-        for dataset in (self.train_data, self.vali_data, self.test_data):
-            if dataset is not None:
-                dataset.close()
+        self._data.close()
 
     def __enter__(self) -> Engine:
         """进入上下文管理器并返回当前引擎实例。"""

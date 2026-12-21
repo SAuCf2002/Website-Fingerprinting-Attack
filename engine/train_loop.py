@@ -13,14 +13,14 @@ import torch.nn as nn
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 
-from data_provider.dataset import DatasetMetadata
-from data_provider.factory import unpack_batch
-from engine.config import EngineConfig
+from data_provider import DatasetMetadata, unpack_batch
+from engine.config import TrainConfig
 from engine.eval_loop import EvalResult
 from engine.hooks import ModelHooks
+from engine.optimizer import get_optimizer
+from engine.scheduler import EarlyStopping, LearningRateScheduler
 from util.checkpoint import load_checkpoint_state_dict
-from util.optimizer import get_optimizer
-from util.scheduler import EarlyStopping, LearningRateScheduler
+from util.metrics import primary_metric_name
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,9 @@ def run_train_loop(
     model: nn.Module,
     train_loader: DataLoader,
     validate_fn: Callable[[], EvalResult],
-    config: EngineConfig,
+    train_config: TrainConfig,
+    batch_size: int,
+    use_amp: bool,
     metadata: DatasetMetadata,
     device: torch.device,
     hooks: ModelHooks,
@@ -59,7 +61,9 @@ def run_train_loop(
         model (nn.Module): 已迁移至 `device` 的待训练模型。
         train_loader (DataLoader): 训练集数据加载器。
         validate_fn (Callable[[], EvalResult]): 每个 epoch 结束后触发验证评估的回调。
-        config (EngineConfig): 不可变引擎超参配置。
+        train_config (TrainConfig): 不可变训练专属超参配置。
+        batch_size (int): 训练批大小（用于空批错误诊断）。
+        use_amp (bool): 是否在 CUDA 上启用自动混合精度训练。
         metadata (DatasetMetadata): 训练集显式元数据。
         device (torch.device): 当前计算设备。
         hooks (ModelHooks): 模型钩子适配器。
@@ -79,43 +83,43 @@ def run_train_loop(
     if train_steps == 0:
         raise RuntimeError(
             f"TRAIN DataLoader produced 0 batches (samples={metadata.num_samples}, "
-            f"batch_size={config.batch_size}, drop_last=True)."
+            f"batch_size={batch_size}, drop_last=True)."
         )
 
-    delta = 1e-2 if config.early_stop_mode == "loose" else 1e-5
-    metric_name = f"AP@{metadata.num_tabs}" if metadata.is_multitab else "F1"
+    delta = 1e-2 if train_config.early_stop_mode == "loose" else 1e-5
+    metric_name = primary_metric_name(metadata.num_tabs)
     early_stopping = EarlyStopping(
-        patience=config.patience,
+        patience=train_config.patience,
         delta=delta,
         metric_name=metric_name,
         best_score=pretrained_best_score,
         verbose=True,
     )
     lr_scheduler = LearningRateScheduler(
-        lradj=config.lradj,
-        train_epochs=config.train_epochs,
-        learning_rate=config.learning_rate,
-        warmup_epoch=config.warmup_epoch,
-        skip_warmup=config.skip_warmup,
+        lradj=train_config.lradj,
+        train_epochs=train_config.train_epochs,
+        learning_rate=train_config.learning_rate,
+        warmup_epoch=train_config.warmup_epoch,
+        skip_warmup=train_config.skip_warmup,
     )
     optimizer = get_optimizer(
         model,
-        optimizer_name=config.optimizer,
-        learning_rate=config.learning_rate,
-        weight_decay=config.weight_decay,
+        optimizer_name=train_config.optimizer,
+        learning_rate=train_config.learning_rate,
+        weight_decay=train_config.weight_decay,
     )
 
-    use_amp = config.use_amp and device.type == "cuda"
-    scaler = GradScaler("cuda") if use_amp else None
-    amp_context = autocast("cuda") if use_amp else nullcontext()
-    accum_steps = config.gradient_accumulation_steps
+    amp_enabled = use_amp and device.type == "cuda"
+    scaler = GradScaler("cuda") if amp_enabled else None
+    amp_context = autocast("cuda") if amp_enabled else nullcontext()
+    accum_steps = train_config.gradient_accumulation_steps
 
     train_start = time.time()
     last_train_loss = float("nan")
     last_vali_loss = float("nan")
     epochs_run = 0
 
-    for epoch in range(config.train_epochs):
+    for epoch in range(train_config.train_epochs):
         epochs_run = epoch + 1
         lr_scheduler.step(optimizer, epochs_run)
         model.train()
@@ -154,7 +158,7 @@ def run_train_loop(
             try:
                 nn.utils.clip_grad_norm_(
                     model.parameters(),
-                    max_norm=config.grad_clip_norm,
+                    max_norm=train_config.grad_clip_norm,
                     error_if_nonfinite=True,
                 )
             except RuntimeError as exc:
@@ -181,9 +185,9 @@ def run_train_loop(
         last_vali_loss = val_result.loss
         elapsed = time.time() - epoch_start
 
-        val_score = val_result.metrics["ap@num_tabs"] if metadata.is_multitab else val_result.metrics["f1"]
+        val_score = val_result.metrics.primary_score
         print(
-            f"[Train] {setting} | Epoch {epochs_run}/{config.train_epochs} ({elapsed:.2f}s) | "
+            f"[Train] {setting} | Epoch {epochs_run}/{train_config.train_epochs} ({elapsed:.2f}s) | "
             f"train_loss={last_train_loss:.4f} vali_loss={last_vali_loss:.4f} {metric_name}={val_score:.4f}"
         )
 
@@ -191,10 +195,10 @@ def run_train_loop(
             print("[EarlyStopping] Non-finite validation loss detected; stopping training.")
             break
 
-        # util.scheduler.EarlyStopping 约定 val_score 越大越优，直接传入正指标值
+        # engine.scheduler.EarlyStopping 约定 val_score 越大越优，直接传入正指标值
         early_stopping(val_score, model, ckpt_path)
         if early_stopping.early_stop:
-            print(f"[EarlyStopping] No improvement for {config.patience} epochs; stopping.")
+            print(f"[EarlyStopping] No improvement for {train_config.patience} epochs; stopping.")
             break
 
     if os.path.exists(ckpt_path):

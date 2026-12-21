@@ -45,7 +45,7 @@ def normalize_split_flag(flag: str) -> str:
     """将外部传入的划分名称规范化为磁盘文件名对应的标准划分标识。
 
     使用时机：
-        `FeatureDataset` 定位 `TRAIN`/`VALID`/`TEST` 文件及 `create_dataloader` 决定
+        `FeatureDataset` 定位 `TRAIN`/`VALID`/`TEST` 文件及 `FeatureDataBundle` 决定
         shuffle / drop_last 策略前调用。
 
     参数：

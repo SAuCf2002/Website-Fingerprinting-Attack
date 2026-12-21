@@ -1,4 +1,4 @@
-"""统一 CLI 入口（run.py）与 DF 扁平批量启动脚本（run_configs/df.py）端到端测试。"""
+"""统一 CLI 入口（run.py）端到端测试。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,8 +7,6 @@ import h5py
 import numpy as np
 
 import run
-from run_configs import df as df_launcher
-from run_configs.grid import expand_config_grid, parse_grid_specs
 
 
 def _write_synthetic_df_h5(dataset_dir: Path, num_samples: int = 4, num_class: int = 2) -> None:
@@ -74,55 +72,3 @@ def test_cli_train_then_eval_end_to_end_with_log_redirection(tmp_path: Path) -> 
     assert len(eval_results) == 1
     assert eval_results[0]["accuracy"] == train_results[0]["accuracy"]
     assert abs(eval_results[0]["total_loss"] - train_results[0]["total_loss"]) < 1e-6
-
-
-def test_df_launcher_commands_are_valid_run_cli_args(capsys) -> None:
-    """验证 run_configs/df.py 生成的命令参数可被 run.build_parser 无误解析且支持 --dry-run。"""
-    argv_list = df_launcher.build_run_argv(
-        dataset_id="DF_Undefended",
-        description="df",
-        data_root="/tmp/wfa_data",
-        checkpoint_root="/tmp/wfa_ckpt",
-        output_root="/tmp/wfa_out",
-    )
-    parsed = run.build_parser().parse_args(argv_list)
-    assert parsed.model == "DF"
-    assert parsed.dataset_id == "DF_Undefended"
-    assert parsed.is_training is True
-    assert parsed.device == "cuda"
-    assert parsed.data_root == "/tmp/wfa_data"
-
-    exit_code = df_launcher.main(["--suite", "standard", "--dry-run"])
-    assert exit_code == 0
-    captured = capsys.readouterr().out
-    assert "run.py" in captured
-    assert "--model DF" in captured
-
-
-def test_launcher_grid_search_expands_inline_lists_and_cli_grid(capsys) -> None:
-    """验证代码内列表值与 CLI --grid 均可按笛卡尔积展开并生成独立 description 后缀。"""
-    # 纯单值配置退化为单次运行
-    assert expand_config_grid({"model": "DF", "learning_rate": "0.002"}) == [
-        ("", {"model": "DF", "learning_rate": "0.002"})
-    ]
-
-    # 人类在代码字典中直接写列表 -> 自动笛卡尔积
-    inline_expanded = expand_config_grid({
-        "model": "DF",
-        "learning_rate": ["0.001", "0.002"],
-        "batch_size": ["64", "128"],
-    })
-    assert len(inline_expanded) == 4
-    assert len({tag for tag, _ in inline_expanded}) == 4
-
-    # AI/自动化通过 --grid 覆盖扫参维度
-    exit_code = df_launcher.main([
-        "--datasets", "DF_Undefended",
-        "--grid", "learning_rate=0.001,0.002", "batch_size=64,128",
-        "--dry-run",
-    ])
-    assert exit_code == 0
-    out = capsys.readouterr().out
-    assert "[4/4] DF_Undefended (df_learning_rate0.002_batch_size128)" in out
-    assert "--learning_rate 0.001" in out
-    assert "--batch_size 64" in out

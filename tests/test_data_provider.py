@@ -9,8 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from data_provider.dataset import DatasetMetadata, FeatureDataset
-from data_provider.factory import create_dataloader, unpack_batch
+from data_provider import DatasetMetadata, FeatureDataBundle, FeatureDataset, unpack_batch
 
 
 def _write_h5_split(
@@ -96,55 +95,90 @@ def test_h5_multitab_metadata_and_default_full_mask(tmp_path: Path) -> None:
         assert mask.all()
 
 
-def test_create_dataloader_drop_last_only_for_train_and_max_samples(tmp_path: Path) -> None:
-    """验证仅 TRAIN 丢弃尾批，VAL/TEST 保留全量样本，且支持 max_samples 与 unpack_batch。"""
+def test_feature_data_bundle_training_mode_and_unpack_batch(tmp_path: Path) -> None:
+    """验证训练模式 FeatureDataBundle 仅对 TRAIN 丢弃尾批、仅对 VALID 截断 max_samples，并支持 unpack_batch。"""
     X = np.zeros((5, 8, 1), dtype=np.float32)
     y = np.array([0, 1, 0, 1, 0], dtype=np.int64)
     last_indexs = np.full(5, 7, dtype=np.int64)
     for split in ("TRAIN", "VALID", "TEST"):
         _write_h5_split(tmp_path / f"{split}.h5", X, y, last_indexs)
 
-    train_ds, train_loader = create_dataloader(
+    with FeatureDataBundle(
         root_path=tmp_path,
-        flag="TRAIN",
-        batch_size=2,
         data_type="MTAF",
+        batch_size=2,
         num_workers=0,
         pin_memory=False,
-    )
-    val_ds, val_loader = create_dataloader(
-        root_path=tmp_path,
-        flag="VAL",
-        batch_size=2,
-        data_type="MTAF",
-        num_workers=0,
-        max_samples=3,
-        pin_memory=False,
-    )
-    test_ds, test_loader = create_dataloader(
-        root_path=tmp_path,
-        flag="TEST",
-        batch_size=2,
-        data_type="MTAF",
-        num_workers=0,
-        pin_memory=False,
-    )
-    try:
-        # 5 条样本、batch_size=2：TRAIN 丢弃尾批剩 4 条；TEST 保留全部 5 条
-        assert sum(batch[0].shape[0] for batch in train_loader) == 4
-        assert sum(batch[0].shape[0] for batch in val_loader) == 3
-        assert sum(batch[0].shape[0] for batch in test_loader) == 5
+        include_train=True,
+        val_max_samples=3,
+    ) as bundle:
+        assert bundle.metadata.num_samples == 5
+        assert bundle.train_loader is not None
+        assert bundle.val_loader is not None
 
-        first_batch = next(iter(test_loader))
+        # 5 条样本、batch_size=2：TRAIN 丢弃尾批剩 4 条；VALID 截断为 3 条；TEST 保留全部 5 条
+        assert sum(batch[0].shape[0] for batch in bundle.train_loader) == 4
+        assert sum(batch[0].shape[0] for batch in bundle.val_loader) == 3
+        assert sum(batch[0].shape[0] for batch in bundle.test_loader) == 5
+
+        first_batch = next(iter(bundle.test_loader))
         bx, by, bmask = unpack_batch(torch.device("cpu"), first_batch)
         assert bx.shape == (2, 8, 1)
         assert by.shape == (2,)
         assert bmask.shape == (2, 8)
         assert bmask.dtype == torch.bool
-    finally:
-        train_ds.close()
-        val_ds.close()
-        test_ds.close()
+
+
+def test_feature_data_bundle_eval_only_and_lazy_eval_train_loader(tmp_path: Path) -> None:
+    """验证纯评估模式仅打开 TEST，且懒打开评估用 TRAIN 时采用 shuffle=False, drop_last=False 覆盖全量样本。"""
+    X_train = np.arange(5 * 8 * 1, dtype=np.float32).reshape(5, 8, 1)
+    y_train = np.array([0, 1, 2, 0, 1], dtype=np.int64)
+    X_test = np.zeros((3, 8, 1), dtype=np.float32)
+    y_test = np.array([0, 1, 2], dtype=np.int64)
+    _write_h5_split(tmp_path / "TRAIN.h5", X_train, y_train)
+    _write_h5_split(tmp_path / "TEST.h5", X_test, y_test)
+
+    with FeatureDataBundle(
+        root_path=tmp_path,
+        data_type="MTAF",
+        batch_size=2,
+        num_workers=0,
+        pin_memory=False,
+        include_train=False,
+    ) as bundle:
+        assert bundle.train_loader is None
+        assert bundle.val_loader is None
+        assert bundle.metadata.num_samples == 3
+        assert sum(batch[0].shape[0] for batch in bundle.test_loader) == 3
+
+        eval_train_loader = bundle.get_or_open_eval_train_loader()
+        # 5 条样本、batch_size=2：纯评估懒加载不丢弃尾批，确保原型统计覆盖 100% 训练样本且顺序确定
+        batches = list(eval_train_loader)
+        assert sum(batch[0].shape[0] for batch in batches) == 5
+        collected_y = torch.cat([batch[1] for batch in batches]).tolist()
+        assert collected_y == [0, 1, 2, 0, 1]
+
+
+def test_feature_data_bundle_closes_opened_handles_on_partial_init_failure(tmp_path: Path) -> None:
+    """验证训练模式初始化中途缺少 VALID.h5 失败时，已打开的 TRAIN.h5 句柄会被自动关闭。"""
+    X = np.zeros((4, 8, 1), dtype=np.float32)
+    y = np.array([0, 1, 0, 1], dtype=np.int64)
+    train_path = tmp_path / "TRAIN.h5"
+    _write_h5_split(train_path, X, y)
+
+    with pytest.raises(FileNotFoundError):
+        FeatureDataBundle(
+            root_path=tmp_path,
+            data_type="MTAF",
+            batch_size=2,
+            num_workers=0,
+            pin_memory=False,
+            include_train=True,
+        )
+
+    # 若 TRAIN.h5 句柄未释放，Windows 下删除文件会抛出 PermissionError
+    train_path.unlink()
+    assert not train_path.exists()
 
 
 def test_missing_dataset_file_raises_file_not_found(tmp_path: Path) -> None:

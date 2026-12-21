@@ -1,4 +1,4 @@
-"""引擎不可变配置、GPU 优先设备校验与惰性模型构造器。"""
+"""引擎不可变配置（`EngineConfig` / `TrainConfig`）与惰性模型构造器。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,29 +8,19 @@ from typing import Any
 
 import torch.nn as nn
 
-from data_provider.dataset import DatasetMetadata
+from data_provider import DatasetMetadata
 from model import get_model_class
-from util.runtime import resolve_device
 
 
 @dataclass(frozen=True)
-class EngineConfig:
-    """单次训练或评估任务的不可变运行配置（无重复默认值，由 CLI 入口统一提供并显式传入）。
+class TrainConfig:
+    """训练专属不可变超参配置（仅训练模式需要，无重复默认值，由 CLI 入口统一显式传入）。
 
     使用时机：
-        由 `run.py` 解析命令行参数后完整组装，或由测试代码显式构造并传入 `Engine`。
-        所有字段均不设默认值，避免与 `run.py` 默认值产生双份真相或漏传参数被静默掩盖。
+        当任务需要执行训练循环时，由 `run.py` 或测试构造并挂载到 `EngineConfig.train`；
+        纯评估模式将 `EngineConfig.train` 置为 `None`，彻底免去填写无关训练超参的负担。
     """
 
-    model: str
-    dataset_root: Path
-    data_type: str
-    is_training: bool
-    device: str
-    batch_size: int
-    num_workers: int
-    shuffle_val: bool
-    max_samples: int | float | None
     train_epochs: int
     learning_rate: float
     weight_decay: float
@@ -43,15 +33,47 @@ class EngineConfig:
     label_smoothing: float
     gradient_accumulation_steps: int
     grad_clip_norm: float
+    shuffle_val: bool
+    max_samples: int | float | None
+
+    def __post_init__(self) -> None:
+        if self.gradient_accumulation_steps < 1:
+            raise ValueError(
+                f"gradient_accumulation_steps must be >= 1, got {self.gradient_accumulation_steps}."
+            )
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    """单次训练或评估任务的不可变运行配置（通用字段 + 可选 `train: TrainConfig`）。
+
+    使用时机：
+        由 `run.py` 解析命令行参数后组装，或由测试代码直接构造并传入 `Engine`。
+        - 训练模式：`train` 为非空 `TrainConfig` 实例；
+        - 纯评估模式：`train=None`（仅需填写 7 个通用必填字段）。
+    """
+
+    model: str
+    dataset_root: Path
+    data_type: str
+    device: str
+    batch_size: int
+    num_workers: int
     use_amp: bool
-    dump_probs_path: Path | None
+    dump_probs_path: Path | None = None
+    train: TrainConfig | None = None
+
+    @property
+    def is_training(self) -> bool:
+        """当前配置是否启用训练模式（等价于 `self.train is not None`）。"""
+        return self.train is not None
 
 
 def build_model(model_name: str, metadata: DatasetMetadata) -> nn.Module:
     """按注册名称惰性加载模型类，并从 `DatasetMetadata` 绑定其声明的显式构造参数。
 
     使用时机：
-        `Engine` 读取只读数据集元数据后实例化网络时调用。
+        `Engine` 读取只读数据集元数据后实例化网络时调用（内部辅助函数）。
 
     参数：
         model_name (str): 模型注册表中的标准模型名称（如 `'DF'`）。

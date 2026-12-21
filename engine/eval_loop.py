@@ -10,10 +10,9 @@ import torch.nn as nn
 from torch.amp import autocast
 from torch.utils.data import DataLoader
 
-from data_provider.dataset import DatasetMetadata
-from data_provider.factory import unpack_batch
+from data_provider import DatasetMetadata, unpack_batch
 from engine.hooks import ModelHooks
-from util.metrics import get_metrics
+from util.metrics import EvalMetrics, get_metrics
 
 
 @dataclass(frozen=True)
@@ -28,7 +27,7 @@ class EvalResult:
     logits: torch.Tensor
     labels: torch.Tensor
     loss: float
-    metrics: dict[str, float]
+    metrics: EvalMetrics
 
 
 def run_eval_loop(
