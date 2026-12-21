@@ -3,13 +3,13 @@ import pytest
 import torch
 import torch.nn as nn
 
-from util.get_optimizer import get_optimizer
-from util.get_setting import get_setting
-from util.learning_rate import EarlyStopping, LearningRateScheduler
+from util.cli import str2bool
 from util.loss import ClassificationLoss
-from util.output_redirection import TeeOutput, output_redirection, restore_output
-from util.result import RunSummary, parse_best_metric, write_result
-from util.str2bool import str2bool
+from util.optimizer import get_optimizer
+from util.report import RunSummary, parse_best_metric, write_result
+from util.scheduler import EarlyStopping, LearningRateScheduler
+from util.setting import get_setting
+from util.tee import TeeOutput, output_redirection, restore_output
 
 
 def test_classification_loss_single_tab_train_smoothing_and_unsmoothed_eval():

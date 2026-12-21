@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from util.result import parse_best_metric
+from util.report import parse_best_metric
 
 
 def unwrap_state_dict(checkpoint: Any) -> OrderedDict[str, torch.Tensor]:
@@ -109,7 +109,7 @@ def resolve_checkpoint(
         is_training (bool): 当前是否为训练模式；False 表示纯评估/测试模式。
         pretrained_model (str | os.PathLike[str] | None): 可选的外部预训练权重文件路径。
         use_pretrained (bool): 训练模式下是否尝试从当前 `setting` 目录续训，默认 False。
-        num_tabs (int): 标签页数量，用于经 `util.result.parse_best_metric` 解析历史 `test_results.txt`。
+        num_tabs (int): 标签页数量，用于经 `util.report.parse_best_metric` 解析历史 `test_results.txt`。
         map_location (str | torch.device): 加载权重时的设备映射，默认 `"cpu"`。
 
     返回：

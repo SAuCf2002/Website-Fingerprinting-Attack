@@ -1,10 +1,10 @@
-"""Contract tests for dual-format checkpoint loading and unwrapping (util.get_checkpoint)."""
+"""Contract tests for dual-format checkpoint loading and unwrapping (util.checkpoint)."""
 from collections import OrderedDict
 import pytest
 import torch
 import torch.nn as nn
 
-from util.get_checkpoint import (
+from util.checkpoint import (
     load_checkpoint_state_dict,
     resolve_checkpoint,
     unwrap_state_dict,

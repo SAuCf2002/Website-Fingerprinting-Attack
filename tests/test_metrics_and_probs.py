@@ -1,15 +1,15 @@
-"""Contract tests for evaluation metrics (util.get_metrics) and probability export (util.dump_probs)."""
+"""Contract tests for evaluation metrics (util.metrics) and probability export (util.probs)."""
 import numpy as np
 import pytest
 import torch
 
-from util.dump_probs import dump_probs
-from util.get_metrics import (
+from util.metrics import (
     classification_metrics,
     get_metrics,
     micro_average_precision,
     micro_pr_curve,
 )
+from util.probs import dump_probs
 
 
 def test_single_label_metrics_match_hand_worked_example():

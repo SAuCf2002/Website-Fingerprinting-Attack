@@ -55,7 +55,7 @@ def _format_metric_lines(num_tabs: int, metrics: Mapping[str, float], decimals: 
 
     参数：
         num_tabs (int): 标签页数（`> 1` 输出 `P@K`/`AP@K`，否则输出 6 项单标签分类指标）。
-        metrics (Mapping[str, float]): 由 `util.get_metrics.get_metrics` 返回的指标字典。
+        metrics (Mapping[str, float]): 由 `util.metrics.get_metrics` 返回的指标字典。
         decimals (int): 保留的小数位数。
 
     返回：
@@ -182,7 +182,7 @@ def parse_best_metric(report_path: str | os.PathLike[str], num_tabs: int = 1) ->
     """从由 `write_result` 生成的 `test_results.txt` 中解析历史最佳核心指标。
 
     使用时机：
-        续训或微调加载已有 checkpoint 时由 `util.get_checkpoint.resolve_checkpoint` 调用，
+        续训或微调加载已有 checkpoint 时由 `util.checkpoint.resolve_checkpoint` 调用，
         获取历史 `F1`（单标签）或 `AP@K`（多标签）以初始化 `EarlyStopping.best_score`。
 
     参数：
