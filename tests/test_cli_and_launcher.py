@@ -8,7 +8,7 @@ import numpy as np
 
 import run
 from run_configs import df as df_launcher
-from run_configs.grid import expand_param_grid, parse_grid_specs
+from run_configs.grid import expand_config_grid, parse_grid_specs
 
 
 def _write_synthetic_df_h5(dataset_dir: Path, num_samples: int = 4, num_class: int = 2) -> None:
@@ -99,16 +99,23 @@ def test_df_launcher_commands_are_valid_run_cli_args(capsys) -> None:
     assert "--model DF" in captured
 
 
-def test_launcher_grid_search_expands_combinations_with_unique_descriptions(capsys) -> None:
-    """验证 run_configs/grid.py 与 --grid 正确展开笛卡尔积，并为每组超参生成独立 description 后缀。"""
-    assert expand_param_grid({}) == [("", {})]
+def test_launcher_grid_search_expands_inline_lists_and_cli_grid(capsys) -> None:
+    """验证代码内列表值与 CLI --grid 均可按笛卡尔积展开并生成独立 description 后缀。"""
+    # 纯单值配置退化为单次运行
+    assert expand_config_grid({"model": "DF", "learning_rate": "0.002"}) == [
+        ("", {"model": "DF", "learning_rate": "0.002"})
+    ]
 
-    grid = parse_grid_specs(["learning_rate=0.001,0.002", "batch_size=64,128"])
-    expanded = expand_param_grid(grid)
-    assert len(expanded) == 4
-    tags = [tag for tag, _ in expanded]
-    assert len(set(tags)) == 4
+    # 人类在代码字典中直接写列表 -> 自动笛卡尔积
+    inline_expanded = expand_config_grid({
+        "model": "DF",
+        "learning_rate": ["0.001", "0.002"],
+        "batch_size": ["64", "128"],
+    })
+    assert len(inline_expanded) == 4
+    assert len({tag for tag, _ in inline_expanded}) == 4
 
+    # AI/自动化通过 --grid 覆盖扫参维度
     exit_code = df_launcher.main([
         "--datasets", "DF_Undefended",
         "--grid", "learning_rate=0.001,0.002", "batch_size=64,128",

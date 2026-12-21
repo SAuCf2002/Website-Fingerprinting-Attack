@@ -12,13 +12,15 @@ import shlex
 import subprocess
 import sys
 
-from run_configs.grid import expand_param_grid, parse_grid_specs
+from run_configs.grid import ParamValue, expand_config_grid, parse_grid_specs
 from util.cli import str2bool
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # DF 专属训练配置（与 run.py 通用默认值一致的参数不在此重复声明）
-DF_BASE_ARGS: dict[str, str] = {
+# 人类手动扫参时，可直接将任意值改为列表（例如 "learning_rate": ["0.001", "0.002"]），
+# 多个列表会自动按笛卡尔积展开并为每组生成独立 description 后缀。
+DF_BASE_ARGS: dict[str, ParamValue] = {
     "model": "DF",
     "optimizer": "Adam",
     "learning_rate": "0.002",
@@ -29,9 +31,6 @@ DF_BASE_ARGS: dict[str, str] = {
     "num_workers": "4",
     "redirect_output_to_checkpoint": "True",
 }
-
-# 可选超参数搜索网格（默认留空表示常规单配置运行；后续 CountMambaCNN 等脚本可按需填写）
-SEARCH_GRID: dict[str, list[str]] = {}
 
 STANDARD_DATASETS: tuple[str, ...] = (
     "DF_DF_Undefended_Direction5000",
@@ -66,6 +65,7 @@ def build_run_argv(
     data_root: str | None = None,
     checkpoint_root: str | None = None,
     output_root: str | None = None,
+    base_params: dict[str, str] | None = None,
     extra_overrides: dict[str, str] | None = None,
 ) -> list[str]:
     """为单个 DF 实验任务构造传给 `run.py` 的参数列表。
@@ -81,12 +81,13 @@ def build_run_argv(
         data_root (str | None): 可选数据集根目录覆盖值。
         checkpoint_root (str | None): 可选权重根目录覆盖值。
         output_root (str | None): 可选输出根目录覆盖值。
+        base_params (dict[str, str] | None): 已展开的单组纯字符串基础参数；为 None 时从 `DF_BASE_ARGS` 取默认单值。
         extra_overrides (dict[str, str] | None): 可选的附加超参覆盖字典。
 
     返回：
         list[str]: 不含 `python` 与 `run.py` 前缀的纯命令行参数列表。
     """
-    params = dict(DF_BASE_ARGS)
+    params = dict(base_params) if base_params is not None else expand_config_grid(DF_BASE_ARGS)[0][1]
     params["dataset_id"] = dataset_id
     params["description"] = description
     params["is_training"] = str(is_training)
@@ -152,14 +153,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.datasets
         else (STANDARD_DATASETS if args.suite == "standard" else MULTITAB_DATASETS)
     )
-    grid = {**SEARCH_GRID, **parse_grid_specs(args.grid)}
-    grid_runs = expand_param_grid(grid)
+    grid_runs = expand_config_grid(DF_BASE_ARGS, extra_grid=parse_grid_specs(args.grid))
     total_runs = len(datasets) * len(grid_runs)
     run_script = str(PROJECT_ROOT / "run.py")
 
     run_index = 0
     for dataset_id in datasets:
-        for grid_tag, overrides in grid_runs:
+        for grid_tag, resolved_params in grid_runs:
             run_index += 1
             desc = f"{args.description}_{grid_tag}" if grid_tag else args.description
             run_argv = build_run_argv(
@@ -170,7 +170,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 data_root=args.data_root,
                 checkpoint_root=args.checkpoint_root,
                 output_root=args.output_root,
-                extra_overrides=overrides,
+                base_params=resolved_params,
             )
             cmd = [sys.executable, run_script, *run_argv]
             cmd_str = " ".join(shlex.quote(part) for part in cmd)
