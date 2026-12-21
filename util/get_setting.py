@@ -1,48 +1,45 @@
-"""实验运行目录名（setting）生成器，用于隔离不同模型与超参组合的权重和日志。"""
+"""实验运行目录名（setting）生成器：模型无关的通用目录命名模板。"""
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Sequence
 
 
-def get_setting(args: Any, ii: int) -> str:
-    """根据模型名、数据集标识、实验描述与关键超参拼装确定性的实验目录名。
+def get_setting(
+    *,
+    model: str,
+    dataset_id: str,
+    description: str,
+    weight_decay: float,
+    itr: int,
+    itr_idx: int,
+    label_smoothing: float | None = None,
+    extra_tags: Sequence[str] = (),
+) -> str:
+    """根据显式实验元信息拼装确定性的实验目录名，用于隔离权重与日志产物。
 
     使用时机：
-        统一入口（`run.py`）每次迭代（seed 循环）开始时调用，生成的 `setting` 字符串
+        统一入口（`run.py`）每次迭代（随机种子循环）开始时调用，生成的 `setting` 字符串
         将作为 `checkpoints/<setting>/` 和 `results/<setting>/` 的子目录名。
+        本函数完全模型无关：不含模型名分支，需要区分特定变体时由调用方通过 `extra_tags` 传入。
 
     参数：
-        args (Any): 命令行参数对象，需包含 `model`、`dataset_id`、`description`、`weight_decay`、`itr`；
-            非 `Holmes` 模型还需包含 `label_smoothing`；
-            `CountMambaCNN` 还需包含 `dropout`、`droppath`（以及可选的 `count_attention_pools`、`count_pre_ln`）。
-        ii (int): 当前重复实验的迭代序号（从 0 开始，用于区分同配置下的多次随机种子运行）。
+        model (str): 模型名称（如 `'DF'`、`'STMWF'`、`'CountMambaCNN'`）。
+        dataset_id (str): 数据集标识（如 `'DF95'`、`'ATOM18'`）。
+        description (str): 本次实验简短描述（如 `'undefended'`、`'lad_insert20'`）。
+        weight_decay (float): 权重衰减系数。
+        itr (int): 计划总重复迭代次数。
+        itr_idx (int): 当前迭代序号（从 0 开始）。
+        label_smoothing (float | None): 可选标签平滑系数；为 None 时省略 `_ls...` 字段（如 Holmes）。
+        extra_tags (Sequence[str]): 可选的附加变体标签序列（如 `('attn16-4', 'preln')`），空字符串会被自动忽略。
 
     返回：
-        str: 确定性的实验目录名称字符串。
+        str: 确定性的实验目录名称字符串，格式为
+            `{model}_{dataset_id}_{description}[_{extra_tags}][_ls{label_smoothing}]_wd{weight_decay}_it{itr}_{itr_idx}`。
     """
-    if args.model == "CountMambaCNN":
-        pools = getattr(args, "count_attention_pools", "16,4")
-        attention = "attn1-1_prefix" if pools == "1,1" else "attn16-4_global"
-        if getattr(args, "count_pre_ln", False):
-            attention += "_preln"
-        # 保留历史 CountMambaCNN 架构标签段，确保与已有权重目录命名规则一致
-        return (
-            f"{args.model}_{args.dataset_id}_{args.description}"
-            f"_m3siso_on1_rf1_cs64_stem8_b2x2_{attention}"
-            f"_do{args.dropout}_dp{args.droppath}"
-            f"_ls{args.label_smoothing}_wd{args.weight_decay}"
-            f"_it{args.itr}_{ii}"
-        )
-
-    if args.model == "Holmes":
-        # Holmes 使用 SupConLoss，不含 label_smoothing 超参
-        return (
-            f"{args.model}_{args.dataset_id}_{args.description}"
-            f"_wd{args.weight_decay}_it{args.itr}_{ii}"
-        )
-
-    return (
-        f"{args.model}_{args.dataset_id}_{args.description}"
-        f"_ls{args.label_smoothing}_wd{args.weight_decay}"
-        f"_it{args.itr}_{ii}"
-    )
+    parts = [model, dataset_id, description]
+    parts.extend(tag for tag in extra_tags if tag)
+    if label_smoothing is not None:
+        parts.append(f"ls{label_smoothing}")
+    parts.append(f"wd{weight_decay}")
+    parts.append(f"it{itr}_{itr_idx}")
+    return "_".join(parts)

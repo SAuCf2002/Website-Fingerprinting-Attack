@@ -1,6 +1,4 @@
 """Contract tests for cleaned training infrastructure utilities."""
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch.nn as nn
@@ -156,32 +154,45 @@ def test_lr_scheduler_cosine_constant_and_validation():
         LearningRateScheduler(lradj="custom", train_epochs=10, learning_rate=1e-3)
 
 
-def test_get_setting_formats_retained_models():
-    base = SimpleNamespace(
-        model="STMWF",
-        dataset_id="DF95",
-        description="undefended",
-        label_smoothing=0.0,
-        weight_decay=0.0,
-        itr=1,
+def test_get_setting_formats_generic_and_optional_tags():
+    assert (
+        get_setting(
+            model="STMWF",
+            dataset_id="DF95",
+            description="undefended",
+            label_smoothing=0.0,
+            weight_decay=0.0,
+            itr=1,
+            itr_idx=0,
+        )
+        == "STMWF_DF95_undefended_ls0.0_wd0.0_it1_0"
     )
-    assert get_setting(base, 0) == "STMWF_DF95_undefended_ls0.0_wd0.0_it1_0"
 
-    cm_cnn = SimpleNamespace(
-        model="CountMambaCNN",
-        dataset_id="ATOM18",
-        description="undefended",
-        count_attention_pools="16,4",
-        count_pre_ln=True,
-        dropout=0.1,
-        droppath=0.2,
-        label_smoothing=0.05,
-        weight_decay=0.05,
-        itr=1,
+    assert (
+        get_setting(
+            model="Holmes",
+            dataset_id="DF95",
+            description="undefended",
+            weight_decay=0.0,
+            itr=1,
+            itr_idx=0,
+        )
+        == "Holmes_DF95_undefended_wd0.0_it1_0"
     )
-    setting = get_setting(cm_cnn, 0)
-    assert setting.startswith("CountMambaCNN_ATOM18_undefended_")
-    assert "attn16-4_global_preln" in setting
+
+    assert (
+        get_setting(
+            model="CountMambaCNN",
+            dataset_id="ATOM18",
+            description="undefended",
+            label_smoothing=0.05,
+            weight_decay=0.05,
+            itr=1,
+            itr_idx=0,
+            extra_tags=("attn16-4", "preln"),
+        )
+        == "CountMambaCNN_ATOM18_undefended_attn16-4_preln_ls0.05_wd0.05_it1_0"
+    )
 
 
 def test_str2bool_parses_truthy_falsy_and_rejects_invalid():
