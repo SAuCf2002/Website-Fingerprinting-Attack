@@ -8,6 +8,7 @@ import numpy as np
 
 import run
 from run_configs import df as df_launcher
+from run_configs.grid import expand_param_grid, parse_grid_specs
 
 
 def _write_synthetic_df_h5(dataset_dir: Path, num_samples: int = 4, num_class: int = 2) -> None:
@@ -96,3 +97,25 @@ def test_df_launcher_commands_are_valid_run_cli_args(capsys) -> None:
     captured = capsys.readouterr().out
     assert "run.py" in captured
     assert "--model DF" in captured
+
+
+def test_launcher_grid_search_expands_combinations_with_unique_descriptions(capsys) -> None:
+    """验证 run_configs/grid.py 与 --grid 正确展开笛卡尔积，并为每组超参生成独立 description 后缀。"""
+    assert expand_param_grid({}) == [("", {})]
+
+    grid = parse_grid_specs(["learning_rate=0.001,0.002", "batch_size=64,128"])
+    expanded = expand_param_grid(grid)
+    assert len(expanded) == 4
+    tags = [tag for tag, _ in expanded]
+    assert len(set(tags)) == 4
+
+    exit_code = df_launcher.main([
+        "--datasets", "DF_Undefended",
+        "--grid", "learning_rate=0.001,0.002", "batch_size=64,128",
+        "--dry-run",
+    ])
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "[4/4] DF_Undefended (df_learning_rate0.002_batch_size128)" in out
+    assert "--learning_rate 0.001" in out
+    assert "--batch_size 64" in out

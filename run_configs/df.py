@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 
+from run_configs.grid import expand_param_grid, parse_grid_specs
 from util.cli import str2bool
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +29,9 @@ DF_BASE_ARGS: dict[str, str] = {
     "num_workers": "4",
     "redirect_output_to_checkpoint": "True",
 }
+
+# 可选超参数搜索网格（默认留空表示常规单配置运行；后续 CountMambaCNN 等脚本可按需填写）
+SEARCH_GRID: dict[str, list[str]] = {}
 
 STANDARD_DATASETS: tuple[str, ...] = (
     "DF_DF_Undefended_Direction5000",
@@ -134,6 +138,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data_root", type=str, default=None, help="数据集根目录")
     parser.add_argument("--checkpoint_root", type=str, default=None, help="权重根目录")
     parser.add_argument("--output_root", type=str, default=None, help="输出根目录")
+    parser.add_argument(
+        "--grid",
+        nargs="*",
+        default=None,
+        help="可选超参数网格覆盖，格式如 learning_rate=0.001,0.002 batch_size=64,128",
+    )
     parser.add_argument("--dry-run", action="store_true", help="仅打印将要执行的命令而不实际运行")
     args = parser.parse_args(argv)
 
@@ -142,24 +152,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.datasets
         else (STANDARD_DATASETS if args.suite == "standard" else MULTITAB_DATASETS)
     )
+    grid = {**SEARCH_GRID, **parse_grid_specs(args.grid)}
+    grid_runs = expand_param_grid(grid)
+    total_runs = len(datasets) * len(grid_runs)
     run_script = str(PROJECT_ROOT / "run.py")
 
-    for index, dataset_id in enumerate(datasets, start=1):
-        run_argv = build_run_argv(
-            dataset_id=dataset_id,
-            description=args.description,
-            is_training=args.is_training,
-            device=args.device,
-            data_root=args.data_root,
-            checkpoint_root=args.checkpoint_root,
-            output_root=args.output_root,
-        )
-        cmd = [sys.executable, run_script, *run_argv]
-        cmd_str = " ".join(shlex.quote(part) for part in cmd)
-        print(f"[{index}/{len(datasets)}] {dataset_id}")
-        print(f"  {cmd_str}")
-        if not args.dry_run:
-            subprocess.run(cmd, cwd=PROJECT_ROOT, check=True)
+    run_index = 0
+    for dataset_id in datasets:
+        for grid_tag, overrides in grid_runs:
+            run_index += 1
+            desc = f"{args.description}_{grid_tag}" if grid_tag else args.description
+            run_argv = build_run_argv(
+                dataset_id=dataset_id,
+                description=desc,
+                is_training=args.is_training,
+                device=args.device,
+                data_root=args.data_root,
+                checkpoint_root=args.checkpoint_root,
+                output_root=args.output_root,
+                extra_overrides=overrides,
+            )
+            cmd = [sys.executable, run_script, *run_argv]
+            cmd_str = " ".join(shlex.quote(part) for part in cmd)
+            print(f"[{run_index}/{total_runs}] {dataset_id} ({desc})")
+            print(f"  {cmd_str}")
+            if not args.dry_run:
+                subprocess.run(cmd, cwd=PROJECT_ROOT, check=True)
 
     return 0
 
