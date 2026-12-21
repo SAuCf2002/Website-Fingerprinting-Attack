@@ -6,11 +6,11 @@ import inspect
 from pathlib import Path
 from typing import Any
 
-import torch
 import torch.nn as nn
 
 from data_provider.dataset import DatasetMetadata
 from model import get_model_class
+from util.runtime import resolve_device
 
 
 @dataclass(frozen=True)
@@ -44,27 +44,6 @@ class EngineConfig:
     grad_clip_norm: float = 1.0
     use_amp: bool = False
     dump_probs_path: Path | None = None
-
-
-def resolve_device(device_spec: str) -> torch.device:
-    """将设备字符串解析为 `torch.device`，请求 CUDA 且无可用 GPU 时立即报错。
-
-    使用时机：
-        由 `run.py` 与 `Engine.__init__` 共享调用，确保 GPU 优先策略与失败语义完全一致，
-        不做静默 CPU 降级。
-
-    参数：
-        device_spec (str): 目标设备描述，默认 `'cuda'`（也可指定 `'cuda:0'`，或在单元测试中显式传入 `'cpu'`）。
-
-    返回：
-        torch.device: 校验通过的 PyTorch 设备对象；请求 CUDA 而不可用时抛出 `RuntimeError`。
-    """
-    device = torch.device(device_spec)
-    if device.type == "cuda" and (not torch.cuda.is_available() or torch.cuda.device_count() == 0):
-        raise RuntimeError(
-            f"CUDA device {device_spec!r} was requested, but no CUDA GPU is available."
-        )
-    return device
 
 
 def build_model(model_name: str, metadata: DatasetMetadata) -> nn.Module:

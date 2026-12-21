@@ -7,6 +7,7 @@ from util.cli import str2bool
 from util.loss import ClassificationLoss
 from util.optimizer import get_optimizer
 from util.report import RunSummary, parse_best_metric, write_result
+from util.runtime import resolve_device, set_seed
 from util.scheduler import EarlyStopping, LearningRateScheduler
 from util.setting import get_setting
 from util.tee import TeeOutput, output_redirection, restore_output
@@ -255,3 +256,20 @@ def test_result_write_and_parse_best_metric_roundtrip(tmp_path):
     write_result(multi_summary, multi_report, summary_path=global_summary)
     assert parse_best_metric(multi_report, num_tabs=3) == pytest.approx(79.125)
     assert parse_best_metric(tmp_path / "missing.txt", num_tabs=1) is None
+
+
+def test_runtime_set_seed_and_resolve_device() -> None:
+    """验证 util.runtime.set_seed 的可复现性以及 resolve_device 的设备解析与 CUDA 快速失败。"""
+    import random
+    import numpy as np
+
+    set_seed(1234, use_cuda=False)
+    sample_a = (random.random(), float(np.random.rand()), float(torch.rand(1).item()))
+    set_seed(1234, use_cuda=False)
+    sample_b = (random.random(), float(np.random.rand()), float(torch.rand(1).item()))
+    assert sample_a == sample_b
+
+    assert resolve_device("cpu", configure_cuda=True) == torch.device("cpu")
+    if not torch.cuda.is_available():
+        with pytest.raises(RuntimeError, match="CUDA"):
+            resolve_device("cuda", configure_cuda=True)

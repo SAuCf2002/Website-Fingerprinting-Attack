@@ -3,25 +3,21 @@
 职责：
 1. 解析精简后的模型、数据、路径、优化器、学习率与评估参数（零 `_MC`/`Mamba3*`/`MambaPrint` 残留）；
 2. 通过 `util.paths.resolve_project_paths` 执行三级路径解析（CLI > 环境变量 > 相对默认目录）；
-3. 默认启用 CUDA GPU 加速配置（`cudnn.benchmark`、`allow_tf32`），不静默降级至 CPU；
-4. 在多种子迭代循环内管理日志重定向、内联打印排序后的参数留痕、加载/保存权重，并驱动
-   `exp.classification.ClassificationExperiment` 执行训练与测试。
+3. 通过 `util.runtime` 校验设备并默认启用 CUDA GPU 加速配置（`cudnn.benchmark`、`allow_tf32`），不静默降级至 CPU；
+4. 在多种子迭代循环内管理日志重定向、内联打印排序后的参数留痕，并委托 `engine.Engine.run` 执行训练与测试。
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
-import random
-
-import numpy as np
-import torch
 
 from data_provider.factory import DATASET_REGISTRY
-from engine import Engine, EngineConfig, resolve_device
+from engine import Engine, EngineConfig
 from model import REGISTERED_MODELS
 from util.cli import str2bool
 from util.paths import ProjectPaths, resolve_project_paths
+from util.runtime import resolve_device, set_seed
 from util.setting import get_setting
 from util.tee import output_redirection, restore_output
 
@@ -111,49 +107,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _set_seed(seed: int, use_cuda: bool) -> None:
-    """设置 Python、NumPy 与 PyTorch 的确定性随机种子。
-
-    使用时机：
-        每次迭代（`itr_idx`）开始前调用。
-
-    参数：
-        seed (int): 本次迭代使用的整数随机种子。
-        use_cuda (bool): 是否同时同步设置 CUDA 随机种子。
-
-    返回：
-        None
-    """
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if use_cuda:
-        torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-
-
-def _configure_cuda_acceleration(device_spec: str) -> torch.device:
-    """校验目标设备并在 CUDA 模式下启用高性能内核选项。
-
-    使用时机：
-        CLI 解析参数后、进入实验迭代前调用；复用 `exp.classification.resolve_device` 执行统一 GPU 校验。
-
-    参数：
-        device_spec (str): 目标设备字符串（如 `'cuda'`、`'cuda:0'`）。
-
-    返回：
-        torch.device: 校验通过的 PyTorch 设备对象。
-    """
-    device = resolve_device(device_spec)
-    if device.type == "cuda":
-        # 启用 cuDNN 自动算法寻优与 TF32 加速，最大化训练与推理吞吐
-        torch.backends.cudnn.deterministic = False
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-    return device
-
-
 def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> EngineConfig:
     """将已解析的 CLI 参数与路径快照转换为不可变 `EngineConfig`。
 
@@ -215,7 +168,7 @@ def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    device = _configure_cuda_acceleration(args.device)
+    device = resolve_device(args.device, configure_cuda=True)
     paths = resolve_project_paths(
         data_root=args.data_root,
         checkpoint_root=args.checkpoint_root,
@@ -228,7 +181,7 @@ def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
     for itr_idx in range(args.itr_start, args.itr_start + args.itr):
         # 使用加法偏移 seed + itr_idx，避免 itr_idx=0 时所有基础种子都退化为 0
         itr_seed = args.seed + itr_idx
-        _set_seed(itr_seed, use_cuda=use_cuda)
+        set_seed(itr_seed, use_cuda=use_cuda)
 
         setting = get_setting(
             model=args.model,
