@@ -1,0 +1,47 @@
+# Website Fingerprinting Attack
+
+A unified training, defense simulation, and evaluation domain for Website Fingerprinting Attack (WFA) models over encrypted network traffic traces.
+
+## Language
+
+### Data & Trace Stages
+
+**Raw Trace**:
+An undefended sequence of packet directions and timestamps captured from a single website visit, before any defense simulation or model-specific feature extraction.
+_Avoid_: Raw dataset, original traffic, undefended H5
+
+**Defended Trace**:
+A traffic sequence produced by applying a **Traffic Defense** to a **Raw Trace**, preserving the same trace-level representation prior to model feature extraction.
+_Avoid_: Defended dataset, padded features
+
+**Traffic Defense**:
+A trace-level perturbation or padding mechanism (such as FRONT, RegulaTor, Tamaraw, TrafficSilver, WTF-PAD, or LAD) that transforms a **Raw Trace** into a **Defended Trace**.
+_Avoid_: Augmentation, preprocessing
+
+**Model Feature Dataset**:
+A model-ready tensor archive converted offline from **Raw Traces** or **Defended Traces** under a fixed split and **Exact Raw-Time Prefix Protocol**, consumed directly during training and evaluation.
+_Avoid_: Raw dataset, cache
+
+**Offline Augmentation**:
+A model-specific offline sample generation step (such as Holmes attribution-based early-stage augmentation) applied when building a **Model Feature Dataset**, rather than during the training loop.
+_Avoid_: Online augmentation, training hook
+
+### Models & Feature Representations
+
+**CountMambaCNN**:
+The primary hybrid Mamba-CNN website fingerprinting model architecture.
+_Avoid_: ATOM18 (as a model name), MambaCNN
+
+**ATOM18**:
+An 18-channel, 20 ms binned traffic feature representation (8192 × 18, `log1p`-scaled) used as a **Model Feature Dataset** format for **CountMambaCNN**.
+_Avoid_: ATOM18 model
+
+### Evaluation & Compatibility
+
+**Exact Raw-Time Prefix Protocol**:
+An evaluation protocol that truncates each **Raw Trace** or **Defended Trace** at exact float64 timestamp cutoffs `tau` over the first 5000 packet records before converting into each model's native **Model Feature Dataset**.
+_Avoid_: Fixed-length truncation, packet-count prefix
+
+**Key-Only Checkpoint Remapping**:
+Adapting a pre-trained model checkpoint to a refactored model implementation solely by renaming `state_dict` parameter keys, without modifying any tensor values or numerical semantics.
+_Avoid_: Weight conversion, fine-tuning adaptation
