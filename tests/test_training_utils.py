@@ -72,15 +72,12 @@ def test_get_optimizer_weight_decay_exclusions_and_generic_model_support():
             self.special._no_weight_decay = True
 
     model = TinyNet()
-    args = SimpleNamespace(
-        optimizer="AdamW",
+    opt = get_optimizer(
+        model,
+        optimizer_name="AdamW",
         learning_rate=1e-3,
         weight_decay=0.05,
-        use_layer_decay=False,
-        layer_decay=0.75,
-        model="CustomUnregisteredModel",
     )
-    opt = get_optimizer(model, args)
     assert isinstance(opt, torch.optim.AdamW)
 
     decay_params = [p for g in opt.param_groups if g["weight_decay"] > 0 for p in g["params"]]
@@ -96,6 +93,9 @@ def test_get_optimizer_weight_decay_exclusions_and_generic_model_support():
         id(model.fc.bias),
         id(model.special),
     } == no_decay_ids
+
+    with pytest.raises(ValueError):
+        get_optimizer(model, optimizer_name="UnknownOpt", learning_rate=1e-3)
 
 
 def test_early_stopping_tracks_improvement_and_patience(tmp_path):
