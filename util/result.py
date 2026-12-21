@@ -1,44 +1,61 @@
-"""测试评估结果的控制台格式化打印与文本报告持久化。"""
+"""测试评估报告格式化、持久化写入与历史最佳指标解析（写读收口在同一模块）。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import datetime
 import os
-from typing import Any
+import re
+from typing import Mapping
 
-import torch
 
-
-def _get_checkpoint_size_mb(args: Any, setting: str) -> float | None:
-    """获取当前实验对应权重文件的磁盘占用大小（单位：MB）。
+@dataclass(frozen=True)
+class RunSummary:
+    """单次实验评估结果的不可变汇总快照。
 
     使用时机：
-        内部辅助函数，由 `print_result` 和 `write_result` 调用以记录模型存储开销。
+        测试阶段（`test()`）结束后由调用方组装，统一传递给 `format_report`、`print_result` 与 `write_result`。
+    """
+
+    setting: str
+    num_tabs: int
+    metrics: Mapping[str, float]
+    num_params: int
+    train_loss: float | None = None
+    vali_loss: float | None = None
+    total_train_time: float | None = None
+    train_epochs: int | None = None
+    checkpoint_file: str | os.PathLike[str] | None = None
+
+
+def _get_file_size_mb(file_path: str | os.PathLike[str] | None) -> float | None:
+    """获取指定权重文件的磁盘占用大小（单位：MB）。
+
+    使用时机：
+        内部辅助函数，由 `format_report` 与 `print_result` 调用。
 
     参数：
-        args (Any): 参数对象，读取 `pretrained_model`（若指定）或 `checkpoints`。
-        setting (str): 当前实验目录名。
+        file_path (str | os.PathLike[str] | None): 权重文件路径；为 None 或文件不存在时返回 None。
 
     返回：
-        float | None: 权重文件大小（MB）；若权重文件不存在则返回 None。
+        float | None: 文件大小（MB），或 None。
     """
-    pretrained = getattr(args, "pretrained_model", None)
-    if pretrained and os.path.exists(pretrained):
-        return os.path.getsize(pretrained) / 1024 / 1024
-    ckpt_path = os.path.join(args.checkpoints, setting, "checkpoint.pth")
-    if os.path.exists(ckpt_path):
-        return os.path.getsize(ckpt_path) / 1024 / 1024
-    return None
+    if file_path is None:
+        return None
+    path = os.fspath(file_path)
+    if not os.path.exists(path):
+        return None
+    return os.path.getsize(path) / 1024 / 1024
 
 
-def _format_metric_lines(num_tabs: int, metrics: dict[str, float], decimals: int) -> list[str]:
+def _format_metric_lines(num_tabs: int, metrics: Mapping[str, float], decimals: int) -> list[str]:
     """将单标签或多标签指标字典格式化为对齐的文本行列表。
 
     使用时机：
-        内部辅助函数，供 `print_result`（4 位小数）和 `write_result`（6 位小数）共享，避免重复拼接逻辑。
+        内部辅助函数，供 `print_result`（4 位小数）和 `format_report`（6 位小数）共享。
 
     参数：
         num_tabs (int): 标签页数（`> 1` 输出 `P@K`/`AP@K`，否则输出 6 项单标签分类指标）。
-        metrics (dict[str, float]): 由 `get_metrics` 返回的指标字典。
+        metrics (Mapping[str, float]): 由 `util.get_metrics.get_metrics` 返回的指标字典。
         decimals (int): 保留的小数位数。
 
     返回：
@@ -60,100 +77,140 @@ def _format_metric_lines(num_tabs: int, metrics: dict[str, float], decimals: int
     ]
 
 
-def print_result(
-    num_tabs: int,
-    metrics: dict[str, float],
-    model: torch.nn.Module,
-    setting: str,
-    args: Any,
-) -> None:
+def format_report(summary: RunSummary, timestamp: str | None = None) -> str:
+    """将 `RunSummary` 渲染为标准文本评估报告（纯函数，无磁盘 I/O）。
+
+    使用时机：
+        由 `write_result` 调用生成报告正文；单元测试也可直接调用校验输出格式。
+
+    参数：
+        summary (RunSummary): 实验汇总数据快照。
+        timestamp (str | None): 可选自定义时间戳字符串；为 None 时自动取当前本地时间。
+
+    返回：
+        str: 带尾部换行符的完整文本报告块。
+    """
+    ts = timestamp or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "=" * 60,
+        "Test Results",
+        "=" * 60,
+        f"Test Time: {ts}",
+        f"Setting: {summary.setting}",
+        f"Train Loss: {summary.train_loss:.6f}" if summary.train_loss is not None else "Train Loss: N/A",
+        f"Vali Loss:  {summary.vali_loss:.6f}" if summary.vali_loss is not None else "Vali Loss:  N/A",
+        f"Test Loss:  {summary.metrics['total_loss']:.6f}",
+        *_format_metric_lines(summary.num_tabs, summary.metrics, decimals=6),
+    ]
+    if summary.total_train_time is not None:
+        hours = int(summary.total_train_time // 3600)
+        minutes = int((summary.total_train_time % 3600) // 60)
+        seconds = int(summary.total_train_time % 60)
+        lines.append(f"Train Time: {hours}h {minutes}m {seconds}s ({summary.total_train_time:.2f}s)")
+        if summary.train_epochs and summary.train_epochs > 0:
+            lines.append(f"Avg Time/Epoch: {summary.total_train_time / summary.train_epochs:.2f}s")
+    else:
+        lines.append("Train Time: N/A")
+
+    lines.append(f"Model Parameters: {summary.num_params}")
+    size = _get_file_size_mb(summary.checkpoint_file)
+    lines.append(f"Model Size: {size:.2f}MB" if size is not None else "Model Size: N/A")
+    lines.append("=" * 60)
+    return "\n".join(lines) + "\n"
+
+
+def print_result(summary: RunSummary) -> None:
     """在终端打印测试集评估指标、模型参数量与权重文件大小。
 
     使用时机：
-        测试阶段（`test()`）计算完最终评估指标后调用，用于向终端实时展示结果。
+        测试阶段（`test()`）计算完最终指标后调用，用于向终端实时展示结果。
 
     参数：
-        num_tabs (int): 标签页数。
-        metrics (dict[str, float]): 由 `get_metrics` 返回的评估指标字典。
-        model (torch.nn.Module): 评估所用模型实例（用于统计总参数量）。
-        setting (str): 当前实验目录名。
-        args (Any): 命令行参数对象（用于定位权重文件计算磁盘大小）。
+        summary (RunSummary): 实验汇总数据快照。
 
     返回：
         None: 直接打印到标准输出。
     """
-    for line in _format_metric_lines(num_tabs, metrics, decimals=4):
+    for line in _format_metric_lines(summary.num_tabs, summary.metrics, decimals=4):
         print(f"[Result] {line}")
-    print(f"[Result] Parameters: {sum(p.numel() for p in model.parameters())}")
-    size = _get_checkpoint_size_mb(args, setting)
+    print(f"[Result] Parameters: {summary.num_params}")
+    size = _get_file_size_mb(summary.checkpoint_file)
     print(f"[Result] Checkpoint Size: {size:.2f}MB" if size is not None else "[Result] Checkpoint Size: N/A")
 
 
 def write_result(
-    checkpoint_path: str | os.PathLike[str],
-    result_path: str | os.PathLike[str],
-    num_tabs: int,
-    train_loss: float,
-    vali_loss: float,
-    metrics: dict[str, float],
-    total_train_time: float | None,
-    model: torch.nn.Module,
-    setting: str,
-    args: Any,
-) -> None:
-    """将完整测试报告写入实验专属 `test_results.txt`，并同步追加到全局汇总结果文件。
+    summary: RunSummary,
+    report_path: str | os.PathLike[str],
+    summary_path: str | os.PathLike[str] | None = None,
+) -> str:
+    """将评估报告写入实验专属 `test_results.txt`，并可选追加到全局汇总结果文件。
 
     使用时机：
-        测试阶段（`test()`）结束后调用；生成的 `test_results.txt` 也会被 `get_checkpoint_indicator`
-        用于续训时解析历史最佳 `F1` / `AP@K`。
+        测试阶段（`test()`）结束后调用；写入的 `report_path` 可直接被本模块的 `parse_best_metric`
+        解析用于后续续训的早停基线。
 
     参数：
-        checkpoint_path (str | os.PathLike[str]): 实验专属结果文件路径（通常为 `<checkpoints>/<setting>/test_results.txt`，覆盖写）。
-        result_path (str | os.PathLike[str]): 全局汇总结果文件路径（通常为 `<results>/result_classification.txt`，追加写）。
-        num_tabs (int): 标签页数。
-        train_loss (float): 训练阶段最终/最佳损失。
-        vali_loss (float): 验证阶段最终/最佳损失。
-        metrics (dict[str, float]): 测试集评估指标字典（必须包含 `'total_loss'` 及对应任务指标）。
-        total_train_time (float | None): 总训练耗时（秒）；纯测试模式下传 None（写入 `N/A`）。
-        model (torch.nn.Module): 评估所用模型实例。
-        setting (str): 当前实验目录名。
-        args (Any): 参数对象（当 `total_train_time` 非空时读取 `args.train_epochs` 计算每轮平均耗时）。
+        summary (RunSummary): 实验汇总数据快照。
+        report_path (str | os.PathLike[str]): 实验专属结果文件路径（通常为 `<checkpoints>/<setting>/test_results.txt`，覆盖写）。
+        summary_path (str | os.PathLike[str] | None): 可选全局汇总结果文件路径（如 `<results>/result_classification.txt`，追加写）。
 
     返回：
-        None: 覆盖写入 `checkpoint_path`，并将相同报告块追加写入 `result_path`。
+        str: 实际写入的报告正文文本。
     """
-    ckpt_result = os.fspath(checkpoint_path)
-    summary_result = os.fspath(result_path)
-    if os.path.dirname(ckpt_result):
-        os.makedirs(os.path.dirname(ckpt_result), exist_ok=True)
-    if os.path.dirname(summary_result):
-        os.makedirs(os.path.dirname(summary_result), exist_ok=True)
+    report_text = format_report(summary)
 
-    with open(ckpt_result, "w", encoding="utf-8") as handle:
-        handle.write("=" * 60 + "\n")
-        handle.write("Test Results\n")
-        handle.write("=" * 60 + "\n")
-        handle.write(f"Test Time: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        handle.write(f"Setting: {setting}\n")
-        handle.write(f"Train Loss: {train_loss:.6f}\n")
-        handle.write(f"Vali Loss:  {vali_loss:.6f}\n")
-        handle.write(f"Test Loss:  {metrics['total_loss']:.6f}\n")
-        for line in _format_metric_lines(num_tabs, metrics, decimals=6):
-            handle.write(f"{line}\n")
-        if total_train_time is not None:
-            hours = int(total_train_time // 3600)
-            minutes = int((total_train_time % 3600) // 60)
-            seconds = int(total_train_time % 60)
-            handle.write(f"Train Time: {hours}h {minutes}m {seconds}s ({total_train_time:.2f}s)\n")
-            handle.write(f"Avg Time/Epoch: {total_train_time / args.train_epochs:.2f}s\n")
+    target = os.fspath(report_path)
+    if os.path.dirname(target):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w", encoding="utf-8") as handle:
+        handle.write(report_text)
+    print(f"[File] Saved test results to {target}")
+
+    if summary_path is not None:
+        summary_target = os.fspath(summary_path)
+        if os.path.dirname(summary_target):
+            os.makedirs(os.path.dirname(summary_target), exist_ok=True)
+        # 直接复用内存中的 report_text 追加写入，避免多余的磁盘二次读取
+        with open(summary_target, "a", encoding="utf-8") as handle:
+            handle.write(report_text)
+        print(f"[File] Appended test results to {summary_target}")
+
+    return report_text
+
+
+def parse_best_metric(report_path: str | os.PathLike[str], num_tabs: int = 1) -> float | None:
+    """从由 `write_result` 生成的 `test_results.txt` 中解析历史最佳核心指标。
+
+    使用时机：
+        续训或微调加载已有 checkpoint 时由 `util.get_checkpoint.resolve_checkpoint` 调用，
+        获取历史 `F1`（单标签）或 `AP@K`（多标签）以初始化 `EarlyStopping.best_score`。
+
+    参数：
+        report_path (str | os.PathLike[str]): `test_results.txt` 文件路径。
+        num_tabs (int): 标签页数；`1` 匹配 `F1`，`> 1` 匹配 `AP@{num_tabs}`。
+
+    返回：
+        float | None: 解析到的指标浮点数；文件不存在或未匹配到时返回 None。
+    """
+    path = os.fspath(report_path)
+    if not os.path.exists(path):
+        return None
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            content = handle.read()
+        if num_tabs > 1:
+            match = re.search(rf"AP@{num_tabs}[=:]\s*([\d.]+)", content, re.IGNORECASE)
+            if match:
+                score = float(match.group(1))
+                print(f"[EarlyStopping] Loaded previous best AP@{num_tabs}: {score:.4f}")
+                return score
         else:
-            handle.write("Train Time: N/A\n")
-        handle.write(f"Model Parameters: {sum(p.numel() for p in model.parameters())}\n")
-        size = _get_checkpoint_size_mb(args, setting)
-        handle.write(f"Model Size: {size:.2f}MB\n" if size is not None else "Model Size: N/A\n")
-        handle.write("=" * 60 + "\n")
-    print(f"[File] Saved test results to {ckpt_result}")
-
-    with open(ckpt_result, "r", encoding="utf-8") as src, open(summary_result, "a", encoding="utf-8") as dst:
-        dst.write(src.read())
-    print(f"[File] Appended test results to {summary_result}")
+            match = re.search(r"F1[=:]\s*([\d.]+)", content, re.IGNORECASE)
+            if match:
+                score = float(match.group(1))
+                print(f"[EarlyStopping] Loaded previous best F1: {score:.4f}")
+                return score
+    except Exception:
+        print("[Warning] Failed to parse previous best metric; starting from scratch.")
+    return None

@@ -5,7 +5,6 @@ import torch
 import torch.nn as nn
 
 from util.get_checkpoint import (
-    get_checkpoint_indicator,
     load_checkpoint_state_dict,
     resolve_checkpoint,
     unwrap_state_dict,
@@ -85,18 +84,6 @@ def test_unwrap_state_dict_rejects_malformed_inputs():
         unwrap_state_dict({"model": "not-a-state-dict"})
     with pytest.raises(ValueError):
         unwrap_state_dict({"weight": torch.zeros(2), "epoch": 5})
-
-
-def test_get_checkpoint_indicator_parses_single_and_multi_tab_metrics(tmp_path):
-    single_file = tmp_path / "single_results.txt"
-    single_file.write_text("Accuracy: 0.910000\nF1:        0.905123\n", encoding="utf-8")
-    assert get_checkpoint_indicator(single_file, num_tabs=1) == pytest.approx(0.905123)
-
-    multi_file = tmp_path / "multi_results.txt"
-    multi_file.write_text("P@3: 82.500000\nAP@3: 79.125000\n", encoding="utf-8")
-    assert get_checkpoint_indicator(multi_file, num_tabs=3) == pytest.approx(79.125)
-
-    assert get_checkpoint_indicator(tmp_path / "missing.txt", num_tabs=1) is None
 
 
 def test_resolve_checkpoint_loads_wrapper_pretrained_model(tmp_path):

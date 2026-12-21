@@ -5,10 +5,11 @@ from collections import OrderedDict
 from collections.abc import Mapping
 import os
 import pickle
-import re
 from typing import Any
 
 import torch
+
+from util.result import parse_best_metric
 
 
 def unwrap_state_dict(checkpoint: Any) -> OrderedDict[str, torch.Tensor]:
@@ -84,46 +85,6 @@ def load_checkpoint_state_dict(
     return unwrap_state_dict(raw)
 
 
-def get_checkpoint_indicator(results_file: str | os.PathLike[str], num_tabs: int) -> float | None:
-    """从历史 `test_results.txt` 中解析上次保存的最佳核心指标分数。
-
-    使用时机：
-        断点续训或基于已有权重微调时调用，用于初始化 `EarlyStopping.best_score`，
-        防止微调初期较低的验证分数覆盖已有的更优 checkpoint。
-
-    参数：
-        results_file (str | os.PathLike[str]): `test_results.txt` 文本路径。
-        num_tabs (int): 标签页数量；`num_tabs == 1` 时匹配 `F1`，`num_tabs > 1` 时匹配 `AP@{num_tabs}`。
-
-    返回：
-        float | None: 解析到的历史最佳指标值；文件不存在或未匹配到时返回 None。
-    """
-    path = os.fspath(results_file)
-    if not os.path.exists(path):
-        return None
-
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            content = handle.read()
-        if num_tabs > 1:
-            # 多标签任务以 AP@K 为早停和最优模型判据
-            match = re.search(rf"AP@{num_tabs}[=:]\s*([\d.]+)", content, re.IGNORECASE)
-            if match:
-                score = float(match.group(1))
-                print(f"[EarlyStopping] Loaded previous best AP@{num_tabs}: {score:.4f}")
-                return score
-        else:
-            # 单标签任务以 macro-F1 为早停和最优模型判据
-            match = re.search(r"F1[=:]\s*([\d.]+)", content, re.IGNORECASE)
-            if match:
-                score = float(match.group(1))
-                print(f"[EarlyStopping] Loaded previous best F1: {score:.4f}")
-                return score
-    except Exception:
-        print("[Warning] Failed to parse previous best metric; starting from scratch.")
-    return None
-
-
 def resolve_checkpoint(
     checkpoint_root: str | os.PathLike[str],
     setting: str,
@@ -148,7 +109,7 @@ def resolve_checkpoint(
         is_training (bool): 当前是否为训练模式；False 表示纯评估/测试模式。
         pretrained_model (str | os.PathLike[str] | None): 可选的外部预训练权重文件路径。
         use_pretrained (bool): 训练模式下是否尝试从当前 `setting` 目录续训，默认 False。
-        num_tabs (int): 标签页数量，用于解析历史 `test_results.txt` 指标（1 解析 F1，>1 解析 AP@K）。
+        num_tabs (int): 标签页数量，用于经 `util.result.parse_best_metric` 解析历史 `test_results.txt`。
         map_location (str | torch.device): 加载权重时的设备映射，默认 `"cpu"`。
 
     返回：
@@ -173,5 +134,5 @@ def resolve_checkpoint(
     state_dict = load_checkpoint_state_dict(load_path, map_location=map_location)
 
     results_file = os.path.join(root, setting, "test_results.txt")
-    pretrained_best_score = get_checkpoint_indicator(results_file, num_tabs)
+    pretrained_best_score = parse_best_metric(results_file, num_tabs)
     return state_dict, pretrained_best_score, checkpoint_path

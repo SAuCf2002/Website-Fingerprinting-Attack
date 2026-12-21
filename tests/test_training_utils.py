@@ -8,6 +8,7 @@ from util.get_setting import get_setting
 from util.learning_rate import EarlyStopping, LearningRateScheduler
 from util.loss import ClassificationLoss
 from util.output_redirection import TeeOutput, output_redirection, restore_output
+from util.result import RunSummary, parse_best_metric, write_result
 from util.str2bool import str2bool
 
 
@@ -217,3 +218,40 @@ def test_output_redirection_mirrors_to_file_and_restores(tmp_path):
     content = log_path.read_text(encoding="utf-8")
     assert "hello-tee-check" in content
     assert "abc" in content
+
+
+def test_result_write_and_parse_best_metric_roundtrip(tmp_path):
+    single_summary = RunSummary(
+        setting="DF_DF95_undefended_ls0.0_wd0.0_it1_0",
+        num_tabs=1,
+        metrics={
+            "total_loss": 0.12,
+            "accuracy": 0.95,
+            "recall": 0.94,
+            "precision": 0.96,
+            "f1": 0.948125,
+            "tpr": 0.94,
+            "fpr": 0.001,
+        },
+        num_params=12345,
+        train_loss=0.10,
+        vali_loss=0.11,
+        total_train_time=125.0,
+        train_epochs=5,
+    )
+    single_report = tmp_path / "single" / "test_results.txt"
+    global_summary = tmp_path / "results" / "summary.txt"
+    write_result(single_summary, single_report, summary_path=global_summary)
+    assert parse_best_metric(single_report, num_tabs=1) == pytest.approx(0.948125)
+    assert "DF_DF95_undefended_ls0.0_wd0.0_it1_0" in global_summary.read_text(encoding="utf-8")
+
+    multi_summary = RunSummary(
+        setting="RF_MT3_undefended_ls0.0_wd0.0_it1_0",
+        num_tabs=3,
+        metrics={"total_loss": 0.30, "p@num_tabs": 82.5, "ap@num_tabs": 79.125},
+        num_params=54321,
+    )
+    multi_report = tmp_path / "multi" / "test_results.txt"
+    write_result(multi_summary, multi_report, summary_path=global_summary)
+    assert parse_best_metric(multi_report, num_tabs=3) == pytest.approx(79.125)
+    assert parse_best_metric(tmp_path / "missing.txt", num_tabs=1) is None
