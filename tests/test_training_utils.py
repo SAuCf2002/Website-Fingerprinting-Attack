@@ -5,100 +5,59 @@ import pytest
 import torch
 import torch.nn as nn
 
-from util.get_criterion import get_criterion
-from util.get_loss import get_test_loss, get_train_loss
 from util.get_optimizer import get_optimizer
 from util.get_setting import get_setting
 from util.learning_rate import EarlyStopping, LearningRateScheduler
+from util.loss import ClassificationLoss
 from util.str2bool import str2bool
 
 
-def test_get_criterion_returns_expected_losses():
-    ce = get_criterion(SimpleNamespace(model="DF", num_tabs=1, use_label_smoothing=False, label_smoothing=0.0))
-    assert isinstance(ce, nn.CrossEntropyLoss)
-    assert ce.label_smoothing == 0.0
-
-    ce_smooth = get_criterion(SimpleNamespace(model="CountMamba", num_tabs=1, use_label_smoothing=True, label_smoothing=0.1))
-    assert isinstance(ce_smooth, nn.CrossEntropyLoss)
-    assert ce_smooth.label_smoothing == pytest.approx(0.1)
-
-    ml = get_criterion(SimpleNamespace(model="RF", num_tabs=2, use_label_smoothing=False, label_smoothing=0.0))
-    assert isinstance(ml, nn.MultiLabelSoftMarginLoss)
-
-    stmwf = get_criterion(SimpleNamespace(model="STMWF", num_tabs=1, use_label_smoothing=False, label_smoothing=0.0))
-    assert isinstance(stmwf, nn.BCEWithLogitsLoss)
-
-    holmes = get_criterion(SimpleNamespace(model="Holmes", num_tabs=1, use_label_smoothing=False, label_smoothing=0.0))
-    assert holmes.__class__.__name__ == "SupConLoss"
-
-
-def test_get_train_loss_valid_only_feature_mask_ignores_invalid_positions():
-    torch.manual_seed(0)
-    # Batch of 2, 4 temporal steps, 3 classes.
-    # Only step 0 is valid for sample 0, and steps 0..1 are valid for sample 1.
-    # Invalid positions are filled with NaN so any accidental selection fails immediately.
-    outputs = torch.full((2, 4, 3), float("nan"))
-    outputs[0, 0] = torch.tensor([2.0, 0.0, -1.0])
-    outputs[1, 0] = torch.tensor([-1.0, 2.0, 0.0])
-    outputs[1, 1] = torch.tensor([-1.0, 2.0, 0.0])
-    feature_mask = torch.tensor([[True, False, False, False], [True, True, False, False]])
-    labels = torch.tensor([0, 1])
-
-    criterion = nn.CrossEntropyLoss()
-    args = SimpleNamespace(num_aug=50, use_label_smoothing=False, label_smoothing=0.0)
-    loss = get_train_loss(outputs, labels, criterion, num_tabs=1, args=args, feature_mask=feature_mask)
-
-    expected = criterion(
-        torch.stack([outputs[0, 0], outputs[1, 0], outputs[1, 1]]),
-        torch.tensor([0, 1, 1]),
-    )
-    assert torch.isfinite(loss)
-    assert loss.item() == pytest.approx(expected.item(), abs=1e-6)
-
-
-def test_get_train_loss_feature_mask_raises_when_sample_has_no_valid_position():
-    outputs = torch.zeros(2, 4, 3)
-    feature_mask = torch.tensor([[True, False, False, False], [False, False, False, False]])
-    labels = torch.tensor([0, 1])
-    args = SimpleNamespace(num_aug=2, use_label_smoothing=False, label_smoothing=0.0)
-    with pytest.raises(ValueError):
-        get_train_loss(outputs, labels, nn.CrossEntropyLoss(), num_tabs=1, args=args, feature_mask=feature_mask)
-
-
-def test_get_train_and_test_loss_standard_single_and_multi_tab():
-    criterion_single = nn.CrossEntropyLoss()
-    logits = torch.tensor([[2.0, 0.0], [0.0, 2.0]])
+def test_classification_loss_single_tab_train_smoothing_and_unsmoothed_eval():
+    logits = torch.tensor([[2.0, 0.0, -1.0], [-1.0, 2.0, 0.0]])
     labels = torch.tensor([[0], [1]])
-    args = SimpleNamespace(num_aug=1, use_label_smoothing=False, label_smoothing=0.0)
 
-    train_loss = get_train_loss(logits, labels, criterion_single, num_tabs=1, args=args)
-    test_loss = get_test_loss(logits, labels, criterion_single, num_tabs=1)
-    assert train_loss.item() == pytest.approx(test_loss.item(), abs=1e-6)
+    loss_fn = ClassificationLoss(num_tabs=1, label_smoothing=0.1)
+    assert not loss_fn.is_multitab
 
-    criterion_multi = nn.MultiLabelSoftMarginLoss()
-    mt_labels = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
-    args_smooth = SimpleNamespace(num_aug=1, use_label_smoothing=True, label_smoothing=0.1)
-    mt_loss = get_train_loss(logits, mt_labels, criterion_multi, num_tabs=2, args=args_smooth)
-    expected_mt = criterion_multi(logits, mt_labels * 0.9 + 0.05)
-    assert mt_loss.item() == pytest.approx(expected_mt.item(), abs=1e-6)
+    train_val = loss_fn.train_loss(logits, labels)
+    eval_val = loss_fn.eval_loss(logits, labels)
+
+    expected_train = nn.CrossEntropyLoss(label_smoothing=0.1)(logits, torch.tensor([0, 1]))
+    expected_eval = nn.CrossEntropyLoss()(logits, torch.tensor([0, 1]))
+    assert train_val.item() == pytest.approx(expected_train.item(), abs=1e-6)
+    assert eval_val.item() == pytest.approx(expected_eval.item(), abs=1e-6)
+    assert train_val.item() != pytest.approx(eval_val.item(), abs=1e-4)
 
 
-def test_get_loss_handles_batch_size_one_and_num_aug_exceeding_seq_len():
-    criterion = nn.CrossEntropyLoss()
-    args = SimpleNamespace(num_aug=1, use_label_smoothing=False, label_smoothing=0.0)
+def test_classification_loss_multi_tab_train_smoothing_and_unsmoothed_eval():
+    logits = torch.tensor([[2.0, 0.0], [0.0, 2.0]])
+    labels = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+
+    loss_fn = ClassificationLoss(num_tabs=2, label_smoothing=0.1)
+    assert loss_fn.is_multitab
+
+    train_val = loss_fn.train_loss(logits, labels)
+    eval_val = loss_fn.eval_loss(logits, labels)
+
+    base = nn.MultiLabelSoftMarginLoss()
+    assert train_val.item() == pytest.approx(base(logits, labels * 0.9 + 0.05).item(), abs=1e-6)
+    assert eval_val.item() == pytest.approx(base(logits, labels).item(), abs=1e-6)
+
+
+def test_classification_loss_handles_batch_size_one_and_validates_config():
+    loss_fn = ClassificationLoss(num_tabs=1, label_smoothing=0.0)
     single_logits = torch.tensor([[1.5, -0.5]])
     single_label_1d = torch.tensor([0])
-    assert torch.isfinite(get_train_loss(single_logits, single_label_1d, criterion, num_tabs=1, args=args))
-    assert torch.isfinite(get_test_loss(single_logits, single_label_1d, criterion, num_tabs=1))
 
-    # 3D padding_mask branch when num_aug > seq_len should clamp safely
-    torch.manual_seed(0)
-    seq_logits = torch.randn(2, 4, 3)
-    padding_mask = torch.ones(2, 8)
-    labels = torch.tensor([0, 2])
-    args_large_aug = SimpleNamespace(num_aug=10, use_label_smoothing=False, label_smoothing=0.0)
-    loss = get_train_loss(seq_logits, labels, criterion, num_tabs=1, args=args_large_aug, padding_mask=padding_mask)
-    assert torch.isfinite(loss)
+    assert torch.isfinite(loss_fn.train_loss(single_logits, single_label_1d))
+    assert torch.isfinite(loss_fn.eval_loss(single_logits, single_label_1d))
+
+    with pytest.raises(ValueError):
+        ClassificationLoss(num_tabs=0)
+    with pytest.raises(ValueError):
+        ClassificationLoss(num_tabs=1, label_smoothing=-0.1)
+    with pytest.raises(ValueError):
+        ClassificationLoss(num_tabs=1, label_smoothing=1.0)
 
 
 def test_get_optimizer_weight_decay_exclusions_and_generic_model_support():
