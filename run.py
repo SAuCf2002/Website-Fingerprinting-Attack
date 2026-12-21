@@ -18,9 +18,8 @@ import numpy as np
 import torch
 
 from data_provider.factory import DATASET_REGISTRY
-from exp.classification import ClassificationExperiment, ExperimentConfig, resolve_device
+from engine import Engine, EngineConfig, resolve_device
 from model import REGISTERED_MODELS
-from util.checkpoint import resolve_checkpoint
 from util.cli import str2bool
 from util.paths import ProjectPaths, resolve_project_paths
 from util.setting import get_setting
@@ -155,18 +154,18 @@ def _configure_cuda_acceleration(device_spec: str) -> torch.device:
     return device
 
 
-def _build_experiment_config(args: argparse.Namespace, paths: ProjectPaths) -> ExperimentConfig:
-    """将已解析的 CLI 参数与路径快照转换为不可变 `ExperimentConfig`。
+def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> EngineConfig:
+    """将已解析的 CLI 参数与路径快照转换为不可变 `EngineConfig`。
 
     使用时机：
-        内部辅助函数，由 `main()` 在启动 `ClassificationExperiment` 前调用。
+        内部辅助函数，由 `main()` 在启动 `Engine` 前调用。
 
     参数：
         args (argparse.Namespace): `build_parser().parse_args(...)` 的输出。
         paths (ProjectPaths): 由 `resolve_project_paths` 解析的项目根目录。
 
     返回：
-        ExperimentConfig: 供实验引擎使用的显式不可变配置。
+        EngineConfig: 供统一引擎使用的显式不可变配置。
     """
     dataset_root = (
         Path(args.root_path).expanduser()
@@ -174,7 +173,7 @@ def _build_experiment_config(args: argparse.Namespace, paths: ProjectPaths) -> E
         else paths.data_root / args.dataset_id
     )
     dump_probs_path = Path(args.dump_probs_path).expanduser() if args.dump_probs_path else None
-    return ExperimentConfig(
+    return EngineConfig(
         model=args.model,
         dataset_root=dataset_root,
         data_type=args.data,
@@ -222,7 +221,7 @@ def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
         checkpoint_root=args.checkpoint_root,
         output_root=args.output_root,
     )
-    config = _build_experiment_config(args, paths)
+    config = _build_engine_config(args, paths)
     use_cuda = device.type == "cuda"
 
     all_results: list[dict[str, float]] = []
@@ -250,33 +249,13 @@ def main(argv: Sequence[str] | None = None) -> list[dict[str, float]]:
             for key, value in sorted(vars(args).items()):
                 print(f"  {key}: {value}")
 
-            with ClassificationExperiment(config, paths) as exp:
-                state_dict, pretrained_best_score, checkpoint_path = resolve_checkpoint(
-                    paths.checkpoint_root,
+            with Engine(config, paths) as engine:
+                metrics = engine.run(
                     setting,
-                    is_training=args.is_training,
                     pretrained_model=args.pretrained_model,
                     use_pretrained=args.use_pretrained,
-                    num_tabs=exp.metadata.num_tabs,
-                    map_location=exp.device,
                 )
-                if state_dict is not None:
-                    exp.model.load_state_dict(state_dict, strict=True)
-
-                if args.is_training:
-                    print("========== Start Training ==========")
-                    exp.train(
-                        setting,
-                        checkpoint_path=checkpoint_path,
-                        pretrained_best_score=pretrained_best_score,
-                    )
-
-                print("========== Start Testing ==========")
-                metrics = exp.test(setting, checkpoint_path=checkpoint_path)
                 all_results.append(metrics)
-
-                if use_cuda:
-                    torch.cuda.empty_cache()
         finally:
             if args.redirect_output_to_checkpoint:
                 restore_output()
