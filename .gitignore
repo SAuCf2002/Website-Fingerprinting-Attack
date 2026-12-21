@@ -1,1 +1,40 @@
 /.agents/skills/
+
+# Runtime data, checkpoints, and outputs (relative defaults)
+/data/
+/checkpoints/
+/results/
+/outputs/
+/probs_dump/
+
+# Local environment overrides
+.env
+.env.local
+
+# Python caches and build artifacts
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.venv/
+venv/
+
+# Large ML datasets, checkpoints, and generated figures/logs
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.pt
+*.pth
+*.pdf
+*.png
+*.log
+
+# IDE and OS files
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
