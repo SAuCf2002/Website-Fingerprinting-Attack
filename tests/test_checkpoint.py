@@ -1,0 +1,111 @@
+"""Contract tests for dual-format checkpoint loading and unwrapping (util.checkpoint)."""
+from collections import OrderedDict
+import pytest
+import torch
+import torch.nn as nn
+
+from util.checkpoint import (
+    load_checkpoint_state_dict,
+    resolve_checkpoint,
+    unwrap_state_dict,
+)
+
+
+def _make_sample_model():
+    return nn.Sequential(
+        nn.Conv1d(2, 4, kernel_size=3),
+        nn.BatchNorm1d(4),
+        nn.Flatten(),
+        nn.Linear(4 * 6, 3),
+    )
+
+
+def _run_forward_to_bump_bn_buffers(model):
+    model.train()
+    x = torch.randn(2, 2, 8)
+    _ = model(x)
+    model.eval()
+
+
+def test_load_raw_ordered_dict_preserves_float32_weights_and_int64_buffers(tmp_path):
+    model = _make_sample_model()
+    _run_forward_to_bump_bn_buffers(model)
+    expected = model.state_dict()
+    assert expected["1.num_batches_tracked"].dtype == torch.int64
+    assert expected["1.num_batches_tracked"].item() == 1
+
+    ckpt_path = tmp_path / "checkpoint.pth"
+    torch.save(expected, ckpt_path)
+
+    loaded = load_checkpoint_state_dict(ckpt_path)
+    assert isinstance(loaded, OrderedDict)
+    assert list(loaded.keys()) == list(expected.keys())
+    for key, ref in expected.items():
+        assert loaded[key].dtype == ref.dtype
+        assert torch.equal(loaded[key], ref)
+
+    target = _make_sample_model()
+    target.load_state_dict(loaded, strict=True)
+
+
+def test_load_wrapper_dict_unwraps_model_key_and_preserves_dtypes(tmp_path):
+    model = _make_sample_model()
+    _run_forward_to_bump_bn_buffers(model)
+    expected = model.state_dict()
+
+    wrapper = {
+        "model": expected,
+        "config": {"wtcm_num_rows": 18, "count_pre_ln": True},
+        "variant": "atom18",
+        "actual_seed": 0,
+        "epoch": 42,
+        "valid": {"f1": 0.985},
+    }
+    ckpt_path = tmp_path / "best.pt"
+    torch.save(wrapper, ckpt_path)
+
+    loaded = load_checkpoint_state_dict(ckpt_path)
+    assert isinstance(loaded, OrderedDict)
+    assert list(loaded.keys()) == list(expected.keys())
+    for key, ref in expected.items():
+        assert loaded[key].dtype == ref.dtype
+        assert torch.equal(loaded[key], ref)
+
+    target = _make_sample_model()
+    target.load_state_dict(loaded, strict=True)
+
+
+def test_unwrap_state_dict_rejects_malformed_inputs():
+    with pytest.raises(ValueError):
+        unwrap_state_dict(["not", "a", "mapping"])
+    with pytest.raises(ValueError):
+        unwrap_state_dict({})
+    with pytest.raises(ValueError):
+        unwrap_state_dict({"model": "not-a-state-dict"})
+    with pytest.raises(ValueError):
+        unwrap_state_dict({"weight": torch.zeros(2), "epoch": 5})
+
+
+def test_resolve_checkpoint_loads_wrapper_pretrained_model(tmp_path):
+    model = _make_sample_model()
+    expected = model.state_dict()
+    pretrained_path = tmp_path / "external" / "best.pt"
+    pretrained_path.parent.mkdir(parents=True)
+    torch.save({"model": expected, "epoch": 10}, pretrained_path)
+
+    setting_dir = tmp_path / "ckpts" / "exp_demo"
+    setting_dir.mkdir(parents=True)
+    (setting_dir / "test_results.txt").write_text("F1: 0.8800\n", encoding="utf-8")
+
+    state_dict, best_score, save_path = resolve_checkpoint(
+        tmp_path / "ckpts",
+        "exp_demo",
+        is_training=False,
+        pretrained_model=pretrained_path,
+        use_pretrained=False,
+        num_tabs=1,
+    )
+    assert best_score == pytest.approx(0.88)
+    assert save_path == str(setting_dir / "checkpoint.pth")
+    for key, ref in expected.items():
+        assert torch.equal(state_dict[key], ref)

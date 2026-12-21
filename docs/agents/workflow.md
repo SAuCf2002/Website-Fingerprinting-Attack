@@ -14,6 +14,8 @@
 - Work on a non-`main` branch and merge to `main` via PR while respecting branch protection.
 - Conventions specific to the shared skills repository (such as creating a date branch after every push) do not apply to this project.
 - Once the user triggers `/implement`, follow the skill to run `tdd` and `code-review` (implement, verify, self-review, and fix) without asking the user to invoke each auxiliary step manually.
+- **Migration-first cleanup**: When migrating code from the legacy remote repository, treat the remote code strictly as a behavioral reference rather than copying it verbatim. Before writing local code, inspect actual callers/configs (read-only) to identify dead branches, unused wrappers, and shallow `args: Any` interfaces; confirm the simplification and deepening plan with the user first, then implement cleanly locally (while respecting ADR-0003 checkpoint invariants). Record any deferred hooks or follow-up seams as comments on the corresponding GitHub Issues so nothing is forgotten.
+- **Chinese docstrings & inline comments**: Every newly authored or refactored module and function must include Chinese docstrings covering when to use it, every input parameter, and its return value/side effects, along with concise Chinese inline comments on key or non-obvious logic.
 - Confirm any material change to scope or acceptance criteria with the user before expanding the task.
 
 ## Verification & Delivery
