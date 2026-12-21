@@ -118,14 +118,12 @@ def test_early_stopping_and_lr_scheduler(tmp_path):
     es(0.55, model, str(ckpt))
     assert es.early_stop
 
-    args = SimpleNamespace(
+    sched = LearningRateScheduler(
         lradj="cosine",
         train_epochs=10,
         learning_rate=1e-3,
         warmup_epoch=2,
-        pretrained_model=None,
     )
-    sched = LearningRateScheduler(args)
     opt = torch.optim.SGD(model.parameters(), lr=1e-3)
     sched.step(opt, 1)
     assert opt.param_groups[0]["lr"] == pytest.approx(0.55e-3)
@@ -134,6 +132,23 @@ def test_early_stopping_and_lr_scheduler(tmp_path):
     sched.step(opt, 10)
     assert opt.param_groups[0]["lr"] >= 1e-5
     assert opt.param_groups[0]["lr"] < 1e-3
+
+    const_sched = LearningRateScheduler(lradj="constant", train_epochs=5, learning_rate=2e-3)
+    const_sched.step(opt, 3)
+    assert opt.param_groups[0]["lr"] == pytest.approx(2e-3)
+
+    skipped_sched = LearningRateScheduler(
+        lradj="cosine",
+        train_epochs=10,
+        learning_rate=1e-3,
+        warmup_epoch=3,
+        skip_warmup=True,
+    )
+    skipped_sched.step(opt, 1)
+    assert opt.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+    with pytest.raises(ValueError):
+        LearningRateScheduler(lradj="custom", train_epochs=10, learning_rate=1e-3)
 
 
 def test_get_setting_and_str2bool():
