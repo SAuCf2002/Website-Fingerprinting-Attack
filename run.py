@@ -15,7 +15,7 @@ from pathlib import Path
 from data_provider import DATASET_REGISTRY
 from engine import Engine, EngineConfig, TrainConfig
 from model import REGISTERED_MODELS
-from util.cli import str2bool
+from util.cli import format_model_arg_tags, parse_model_args, str2bool
 from util.metrics import EvalMetrics
 from util.paths import ProjectPaths, resolve_project_paths
 from util.runtime import resolve_device, set_seed
@@ -109,13 +109,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="在线前缀采样最小有效长度下限（仅在 --prefix_sampling True 时生效）",
     )
-    parser.add_argument(
-        "--prefix_mask_mode",
-        type=str,
-        default="padding",
-        choices=("padding", "valid"),
-        help="3D 前缀监督有效掩码模式：padding（默认，通用下采样 padding_mask）或 valid（调用模型 output_valid_mask）；因果模型自动固定为 valid",
-    )
 
     # DataLoader 与评估选项
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader 子进程数")
@@ -123,66 +116,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_samples", type=float, default=None, help="验证集最大样本数或比例")
     parser.add_argument("--dump_probs_path", type=str, default=None, help="测试集概率与标签导出 .npz 路径")
 
-    # 模型专属结构开关（仅 CountMambaCNN 使用，透传至 EngineConfig.model_kwargs）
+    # 模型无关通用参数透传接缝（ADR-0004：按目标模型 __init__ 类型注解自动转换并校验）
     parser.add_argument(
-        "--count_pre_ln",
-        type=str2bool,
-        default=False,
-        help="CountMambaCNN 是否在 Mamba3 输入前启用 Pre-LayerNorm（True=133 keys，False=125 keys）",
-    )
-    parser.add_argument(
-        "--count_attention_pools",
-        type=str,
-        default="16,4",
-        choices=("16,4", "1,1"),
-        help="CountMambaCNN 两阶段跨通道注意力池化 bins（16,4 全局 / 1,1 严格因果流式）",
+        "--model_arg",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="模型专属可选参数（可重复传入，格式 KEY=VALUE；自动按目标模型 __init__ 注解转换类型）",
     )
 
     return parser
 
 
-def _collect_model_kwargs(args: argparse.Namespace) -> dict[str, object]:
-    """提取需要透传给 `EngineConfig.model_kwargs` 的模型专属结构开关。
-
-    使用时机：
-        内部辅助函数，由 `_build_engine_config` 调用。当目标模型为 `CountMambaCNN` 或用户显式
-        传入非默认值时写入字典（若误传给不支持的模型，将在 `build_model` 快速报 `ValueError`）。
-
-    参数：
-        args (argparse.Namespace): `build_parser().parse_args(...)` 的输出。
-
-    返回：
-        dict[str, object]: 需透传的模型构造关键字参数字典。
-    """
-    kwargs: dict[str, object] = {}
-    if args.model == "CountMambaCNN" or args.count_pre_ln:
-        kwargs["count_pre_ln"] = args.count_pre_ln
-    if args.model == "CountMambaCNN" or args.count_attention_pools != "16,4":
-        kwargs["count_attention_pools"] = args.count_attention_pools
-    return kwargs
-
-
-def _collect_extra_tags(args: argparse.Namespace) -> tuple[str, ...]:
-    """根据非默认模型结构开关生成 `RunWorkspace` 目录区分标签，防止不同变体互相覆盖权重。
-
-    使用时机：
-        内部辅助函数，由 `main()` 构造 `RunWorkspace.from_params(..., extra_tags=...)` 时调用。
-
-    参数：
-        args (argparse.Namespace): `build_parser().parse_args(...)` 的输出。
-
-    返回：
-        tuple[str, ...]: 追加到实验目录名的非默认标签元组（全默认时返回空元组）。
-    """
-    tags: list[str] = []
-    if args.count_pre_ln:
-        tags.append("preln")
-    if args.count_attention_pools != "16,4":
-        tags.append(f"attn{args.count_attention_pools.replace(',', '-')}")
-    return tuple(tags)
-
-
-def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> EngineConfig:
+def _build_engine_config(
+    args: argparse.Namespace,
+    paths: ProjectPaths,
+    *,
+    model_kwargs: dict[str, str] | None = None,
+) -> EngineConfig:
     """将已解析的 CLI 参数与路径快照转换为不可变 `EngineConfig`。
 
     使用时机：
@@ -191,6 +142,7 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
     参数：
         args (argparse.Namespace): `build_parser().parse_args(...)` 的输出。
         paths (ProjectPaths): 由 `resolve_project_paths` 解析的项目根目录。
+        model_kwargs (dict[str, str] | None): 可选预解析的 `--model_arg` 字典；为 None 时从 `args.model_arg` 解析。
 
     返回：
         EngineConfig: 供统一引擎使用的显式不可变配置。
@@ -201,6 +153,9 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
         else paths.data_root / args.dataset_id
     )
     dump_probs_path = Path(args.dump_probs_path).expanduser() if args.dump_probs_path else None
+    resolved_model_kwargs = (
+        parse_model_args(args.model_arg) if model_kwargs is None else model_kwargs
+    )
     train_config = (
         TrainConfig(
             train_epochs=args.train_epochs,
@@ -219,7 +174,6 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
             max_samples=args.max_samples,
             prefix_sampling=args.prefix_sampling,
             min_prefix_len=args.min_prefix_len,
-            prefix_mask_mode=args.prefix_mask_mode,
         )
         if args.is_training
         else None
@@ -234,7 +188,7 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
         use_amp=args.use_amp,
         dump_probs_path=dump_probs_path,
         train=train_config,
-        model_kwargs=_collect_model_kwargs(args),
+        model_kwargs=resolved_model_kwargs,
     )
 
 
@@ -260,7 +214,9 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
         checkpoint_root=args.checkpoint_root,
         output_root=args.output_root,
     )
-    config = _build_engine_config(args, paths)
+    model_args = parse_model_args(args.model_arg)
+    extra_tags = format_model_arg_tags(model_args)
+    config = _build_engine_config(args, paths, model_kwargs=model_args)
 
     all_results: list[EvalMetrics] = []
     for itr_idx in range(args.itr_start, args.itr_start + args.itr):
@@ -277,7 +233,7 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
             itr=args.itr,
             itr_idx=itr_idx,
             label_smoothing=args.label_smoothing,
-            extra_tags=_collect_extra_tags(args),
+            extra_tags=extra_tags,
         )
 
         with workspace.capture_logs(enabled=args.redirect_output_to_checkpoint):

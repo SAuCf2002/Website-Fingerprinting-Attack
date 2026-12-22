@@ -12,7 +12,14 @@ from data_provider.bundle import (
     FeatureDatasetProtocol,
     unpack_batch,
 )
-from data_provider.dataset import DatasetMetadata, FeatureDataset
+from data_provider.dataset import (
+    HOLMES_TAF_LAYOUT,
+    MTAF_LAYOUT,
+    DatasetMetadata,
+    FeatureDataset,
+    HolmesTAFDataset,
+    TensorLayout,
+)
 
 __all__ = [
     "DATASET_REGISTRY",
@@ -20,5 +27,9 @@ __all__ = [
     "FeatureDataBundle",
     "FeatureDataset",
     "FeatureDatasetProtocol",
+    "HOLMES_TAF_LAYOUT",
+    "HolmesTAFDataset",
+    "MTAF_LAYOUT",
+    "TensorLayout",
     "unpack_batch",
 ]

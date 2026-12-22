@@ -9,13 +9,53 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import inspect
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+
+
+class ModelHookProtocol(Protocol):
+    """可选单向模型钩子静态协议（仅文档与静态类型约束，模型按需实现任意子集，零反向导入 `engine/`）。
+
+    使用时机：
+        作为 `ModelHooks` 与模型包之间的显式单向契约：模型无需继承本协议，
+        仅按需实现所需钩子方法或属性，`ModelHooks.__init__` 在初始化期一次性完成绑定。
+    """
+
+    prefix_supervision_samples: int
+
+    def compute_train_loss(
+        self,
+        outputs: Any,
+        labels: torch.Tensor,
+        *,
+        padding_mask: torch.Tensor,
+        label_smoothing: float = ...,
+    ) -> torch.Tensor: ...
+
+    def compute_eval_loss(
+        self,
+        outputs: Any,
+        labels: torch.Tensor,
+        *,
+        padding_mask: torch.Tensor,
+    ) -> torch.Tensor: ...
+
+    def predict_logits(self, outputs: Any) -> torch.Tensor: ...
+
+    def prepare_eval(self, train_loader: DataLoader, device: torch.device) -> None: ...
+
+    def output_valid_mask(
+        self,
+        padding_mask: torch.Tensor,
+        feature_count: int,
+    ) -> torch.Tensor | None: ...
+
+    def no_weight_decay(self) -> Iterable[str]: ...
 
 
 def normalize_classification_targets(
@@ -150,31 +190,56 @@ class ModelHooks:
         *,
         num_tabs: int,
         label_smoothing: float = 0.0,
-        prefix_mask_mode: str = "padding",
     ) -> None:
-        """初始化模型钩子适配器与默认分类损失模块。
+        """初始化模型钩子适配器：一次性绑定模型可选钩子并构造默认分类损失。
 
         参数：
-            model (nn.Module): 待运行的 PyTorch 模型实例。
+            model (nn.Module): 待运行的 PyTorch 模型实例（可按 `ModelHookProtocol` 实现任意可选钩子）。
             num_tabs (int): 标签页数量（1 为单标签，>1 为多标签）。
             label_smoothing (float): 默认训练损失的标签平滑系数，纯评估模式默认为 0.0。
-            prefix_mask_mode (str): 3D 前缀监督有效掩码模式：`'padding'`（默认，通用下采样）
-                或 `'valid'`（优先调用模型 `output_valid_mask`）；因果模型（`model.causal=True`）
-                自动强制使用 `output_valid_mask`。
 
         返回：
             None
         """
-        if prefix_mask_mode not in ("padding", "valid"):
-            raise ValueError(
-                f"prefix_mask_mode must be 'padding' or 'valid', got {prefix_mask_mode!r}."
-            )
         self._model = model
-        self._prefix_mask_mode = prefix_mask_mode
         self._default_loss = ClassificationLoss(
             num_tabs=num_tabs,
             label_smoothing=label_smoothing,
         )
+
+        # 初始化期一次性绑定全部可选钩子，避免在训练/评估热循环中反复执行 getattr 与签名反射
+        train_loss_hook = getattr(model, "compute_train_loss", None)
+        self._compute_train_loss_fn: Callable[..., torch.Tensor] | None = (
+            train_loss_hook if callable(train_loss_hook) else None
+        )
+        self._train_loss_accepts_label_smoothing: bool = (
+            "label_smoothing" in inspect.signature(self._compute_train_loss_fn).parameters
+            if self._compute_train_loss_fn is not None
+            else False
+        )
+
+        eval_loss_hook = getattr(model, "compute_eval_loss", None)
+        self._compute_eval_loss_fn: Callable[..., torch.Tensor] | None = (
+            eval_loss_hook if callable(eval_loss_hook) else None
+        )
+
+        predict_logits_hook = getattr(model, "predict_logits", None)
+        self._predict_logits_fn: Callable[[Any], torch.Tensor] | None = (
+            predict_logits_hook if callable(predict_logits_hook) else None
+        )
+
+        prepare_eval_hook = getattr(model, "prepare_eval", None)
+        self._prepare_eval_fn: Callable[[DataLoader, torch.device], None] | None = (
+            prepare_eval_hook if callable(prepare_eval_hook) else None
+        )
+
+        output_valid_mask_hook = getattr(model, "output_valid_mask", None)
+        self._output_valid_mask_fn: Callable[[torch.Tensor, int], torch.Tensor | None] | None = (
+            output_valid_mask_hook if callable(output_valid_mask_hook) else None
+        )
+
+        prefix_k = getattr(model, "prefix_supervision_samples", None)
+        self._prefix_supervision_samples: int | None = None if prefix_k is None else int(prefix_k)
 
     def _resolve_prefix_valid_mask(
         self,
@@ -185,7 +250,8 @@ class ModelHooks:
 
         使用时机：
             内部辅助方法，由 `compute_train_loss` 在处理声明了 `prefix_supervision_samples`
-            的 3D 序列模型输出时调用。
+            的 3D 序列模型输出时调用。严格遵守模型无关统一规则：若模型实现了 `output_valid_mask`
+            且返回非 `None` 掩码张量则直接采用，否则统一回退至通用 `downsample_padding_mask`。
 
         参数：
             padding_mask (torch.Tensor): 输入级布尔有效掩码 `(B, L_in)`。
@@ -194,14 +260,13 @@ class ModelHooks:
         返回：
             torch.Tensor: 与输出长度对齐的布尔有效掩码 `(B, out_len)`。
         """
+        if self._output_valid_mask_fn is not None:
+            resolved = self._output_valid_mask_fn(padding_mask, out_len)
+            if resolved is not None:
+                return resolved
+
         from engine.prefix_supervision import downsample_padding_mask
 
-        output_valid_mask_fn = getattr(self._model, "output_valid_mask", None)
-        is_causal = bool(getattr(self._model, "causal", False))
-        # 因果模式下（如 CountMambaCNN 1/1）固定使用模型自带 output_valid_mask，避免监督未发射槽位；
-        # 非因果模式默认使用通用 padding_mask 下采样，显式 --prefix_mask_mode valid 时再适配 output_valid_mask。
-        if callable(output_valid_mask_fn) and (is_causal or self._prefix_mask_mode == "valid"):
-            return output_valid_mask_fn(padding_mask, out_len)
         return downsample_padding_mask(padding_mask, out_len)
 
     def compute_train_loss(
@@ -223,21 +288,19 @@ class ModelHooks:
         返回：
             torch.Tensor: 可反向传播的标量训练损失张量。
         """
-        hook = getattr(self._model, "compute_train_loss", None)
-        if callable(hook):
+        if self._compute_train_loss_fn is not None:
             # 若模型钩子显式声明 label_smoothing，则透传引擎统一配置值（避免 CLI 参数被静默忽略）
-            if "label_smoothing" in inspect.signature(hook).parameters:
-                return hook(
+            if self._train_loss_accepts_label_smoothing:
+                return self._compute_train_loss_fn(
                     outputs,
                     labels,
                     padding_mask=padding_mask,
                     label_smoothing=self._default_loss.label_smoothing,
                 )
-            return hook(outputs, labels, padding_mask=padding_mask)
+            return self._compute_train_loss_fn(outputs, labels, padding_mask=padding_mask)
 
-        prefix_k = getattr(self._model, "prefix_supervision_samples", None)
         if (
-            prefix_k is not None
+            self._prefix_supervision_samples is not None
             and isinstance(outputs, torch.Tensor)
             and outputs.ndim == 3
         ):
@@ -248,7 +311,7 @@ class ModelHooks:
                 outputs,
                 labels,
                 valid_mask,
-                num_samples=int(prefix_k),
+                num_samples=self._prefix_supervision_samples,
                 num_tabs=self._default_loss.num_tabs,
                 label_smoothing=self._default_loss.label_smoothing,
             )
@@ -274,9 +337,8 @@ class ModelHooks:
         返回：
             torch.Tensor: 标量评估损失张量。
         """
-        hook = getattr(self._model, "compute_eval_loss", None)
-        if callable(hook):
-            return hook(outputs, labels, padding_mask=padding_mask)
+        if self._compute_eval_loss_fn is not None:
+            return self._compute_eval_loss_fn(outputs, labels, padding_mask=padding_mask)
         return self._default_loss.eval_loss(outputs, labels)
 
     def extract_logits(self, outputs: Any) -> torch.Tensor:
@@ -292,9 +354,8 @@ class ModelHooks:
         返回：
             torch.Tensor: 形状 `(B, num_class)` 的类别得分张量。
         """
-        hook = getattr(self._model, "predict_logits", None)
-        if callable(hook):
-            return hook(outputs)
+        if self._predict_logits_fn is not None:
+            return self._predict_logits_fn(outputs)
         return outputs
 
     def prepare_eval(
@@ -315,7 +376,6 @@ class ModelHooks:
         返回：
             None
         """
-        hook = getattr(self._model, "prepare_eval", None)
-        if not callable(hook):
+        if self._prepare_eval_fn is None:
             return
-        hook(train_loader_provider(), device)
+        self._prepare_eval_fn(train_loader_provider(), device)

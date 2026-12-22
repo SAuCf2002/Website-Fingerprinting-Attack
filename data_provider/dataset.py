@@ -25,6 +25,41 @@ _SPLIT_ALIASES: dict[str, str] = {
 
 
 @dataclass(frozen=True)
+class TensorLayout:
+    """只读 Model Feature Dataset 特征张量 `X` 的维度布局描述。
+
+    使用时机：
+        用于参数化 `FeatureDataset` 的期望维度与时间/通道轴索引，使 3D `MTAF` `(N, L, C)`
+        与 4D `HolmesTAF` `(N, 3, 2, L)` 共享同一套懒打开、分块缓存、多进程安全的只读 HDF5 实现。
+    """
+
+    ndim: int
+    time_axis: int
+    channel_axis: int
+
+    def __post_init__(self) -> None:
+        if self.ndim < 2:
+            raise ValueError(f"TensorLayout.ndim must be >= 2, got {self.ndim}.")
+        if not (1 <= self.time_axis < self.ndim):
+            raise ValueError(
+                f"TensorLayout.time_axis must be in [1, {self.ndim - 1}], got {self.time_axis}."
+            )
+        if not (1 <= self.channel_axis < self.ndim):
+            raise ValueError(
+                f"TensorLayout.channel_axis must be in [1, {self.ndim - 1}], got {self.channel_axis}."
+            )
+        if self.time_axis == self.channel_axis:
+            raise ValueError(
+                f"TensorLayout.time_axis and channel_axis must differ, both got {self.time_axis}."
+            )
+
+
+# 标准只读 Model Feature Dataset 张量布局常量
+MTAF_LAYOUT = TensorLayout(ndim=3, time_axis=1, channel_axis=2)
+HOLMES_TAF_LAYOUT = TensorLayout(ndim=4, time_axis=3, channel_axis=1)
+
+
+@dataclass(frozen=True)
 class DatasetMetadata:
     """只读 Model Feature Dataset 的显式维度与任务元数据快照。
 
@@ -39,6 +74,7 @@ class DatasetMetadata:
     num_channels: int
     num_samples: int
     is_multitab: bool
+    feature_shape: tuple[int, ...]
 
 
 def normalize_split_flag(flag: str) -> str:
@@ -125,6 +161,8 @@ class FeatureDataset(Dataset):
         root_path: str | os.PathLike[str],
         flag: str = "TRAIN",
         max_samples: int | float | None = None,
+        *,
+        layout: TensorLayout = MTAF_LAYOUT,
     ) -> None:
         """初始化只读 HDF5 特征数据集并提取显式 `DatasetMetadata`。
 
@@ -133,12 +171,15 @@ class FeatureDataset(Dataset):
             flag (str): 数据划分标识（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`），默认 `'TRAIN'`。
             max_samples (int | float | None): 可选只读样本截断上限（`None` 为全量，
                 `(0, 1]` 浮点为比例，`> 1` 为绝对条数）。
+            layout (TensorLayout): 特征张量 `X` 的维度布局描述，默认 3D `MTAF_LAYOUT`。
 
         返回：
-            None: 若目录中不存在对应的 `.h5` 文件，抛出 `FileNotFoundError`。
+            None: 若目录中不存在对应的 `.h5` 文件抛出 `FileNotFoundError`；若维度或
+                `last_indexs` 越界则关闭句柄并抛出 `ValueError`。
         """
         self.root_path = Path(root_path)
         self.flag = normalize_split_flag(flag)
+        self._layout = layout
         self._h5_path = self.root_path / f"{self.flag}.h5"
         self._h5_file: Any = None
         self._X: Any = None
@@ -154,14 +195,35 @@ class FeatureDataset(Dataset):
         y_all = np.asarray(self._h5_file["y"][:])
         last_all = np.asarray(self._h5_file["last_indexs"][:]) if "last_indexs" in self._h5_file else None
 
-        if self._X.ndim != 3:
+        if self._X.ndim != self._layout.ndim:
+            shape = self._X.shape
             self.close()
-            raise ValueError(f"Expected 3D feature tensor X (N, L, C), got shape {self._X.shape}.")
+            raise ValueError(
+                f"Expected {self._layout.ndim}D feature tensor X for layout {self._layout}, got shape {shape}."
+            )
 
         total_samples = int(self._X.shape[0])
         if total_samples == 0:
             self.close()
             raise ValueError(f"Dataset split {self.flag} in {self.root_path} is empty.")
+
+        seq_len = int(self._X.shape[self._layout.time_axis])
+        num_channels = int(self._X.shape[self._layout.channel_axis])
+        feature_shape = tuple(int(dim) for dim in self._X.shape[1:])
+
+        if last_all is not None:
+            if last_all.ndim != 1 or last_all.shape[0] != total_samples:
+                self.close()
+                raise ValueError(
+                    f"Expected 1D last_indexs of length {total_samples}, got shape {last_all.shape}."
+                )
+            if bool(np.any((last_all < 0) | (last_all >= seq_len))):
+                min_idx = int(np.min(last_all))
+                max_idx = int(np.max(last_all))
+                self.close()
+                raise ValueError(
+                    f"last_indexs must lie in [0, {seq_len - 1}], got range [{min_idx}, {max_idx}]."
+                )
 
         # 始终基于全量标签推导类别数，防止 max_samples 截断子集丢失类别总数信息
         num_class, num_tabs, is_multitab = _infer_label_metadata(y_all)
@@ -172,10 +234,11 @@ class FeatureDataset(Dataset):
         self._metadata = DatasetMetadata(
             num_class=num_class,
             num_tabs=num_tabs,
-            seq_len=int(self._X.shape[1]),
-            num_channels=int(self._X.shape[2]),
+            seq_len=seq_len,
+            num_channels=num_channels,
             num_samples=self._num_samples,
             is_multitab=is_multitab,
+            feature_shape=feature_shape,
         )
 
     @property
@@ -289,3 +352,35 @@ class FeatureDataset(Dataset):
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         """退出上下文管理器时自动关闭底层只读文件句柄。"""
         self.close()
+
+
+class HolmesTAFDataset(FeatureDataset):
+    """4D `HolmesTAF` 布局 `(N, 3, 2, L)` 只读特征数据集薄适配器。
+
+    使用时机：
+        由 `DATASET_REGISTRY['HolmesTAF']` 注册并供 `FeatureDataBundle` 按布局名实例化，
+        完全复用 `FeatureDataset` 的只读 HDF5 懒打开、分块缓存、多进程 pickle 与掩码契约。
+    """
+
+    def __init__(
+        self,
+        root_path: str | os.PathLike[str],
+        flag: str = "TRAIN",
+        max_samples: int | float | None = None,
+    ) -> None:
+        """以 4D `HOLMES_TAF_LAYOUT` 初始化只读 HDF5 特征数据集。
+
+        参数：
+            root_path (str | os.PathLike[str]): 包含 `TRAIN.h5`/`VALID.h5`/`TEST.h5` 的目录路径。
+            flag (str): 数据划分标识（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`），默认 `'TRAIN'`。
+            max_samples (int | float | None): 可选只读样本截断上限。
+
+        返回：
+            None
+        """
+        super().__init__(
+            root_path=root_path,
+            flag=flag,
+            max_samples=max_samples,
+            layout=HOLMES_TAF_LAYOUT,
+        )
