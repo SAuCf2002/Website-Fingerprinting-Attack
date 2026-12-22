@@ -15,9 +15,8 @@ import subprocess
 import sys
 from typing import TypeAlias
 
-from util.cli import format_model_arg_tags, parse_model_args, str2bool
+from util.cli import str2bool
 from util.paths import resolve_project_paths
-from util.workspace import RunWorkspace
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -229,7 +228,7 @@ def _build_run_argv(
     params = dict(base_params)
     params["dataset_id"] = dataset_id
     params["description"] = description
-    params.setdefault("is_training", str(is_training))
+    params["is_training"] = str(is_training)
     params["device"] = device
     if data_root:
         params["data_root"] = data_root
@@ -275,18 +274,7 @@ def _derive_stage_checkpoint_path(stage_run_argv: Sequence[str]) -> Path:
         checkpoint_root=parsed.checkpoint_root,
         output_root=parsed.output_root,
     )
-    extra_tags = format_model_arg_tags(parse_model_args(parsed.model_arg))
-    workspace = RunWorkspace.from_params(
-        paths,
-        model=parsed.model,
-        dataset_id=parsed.dataset_id,
-        description=parsed.description,
-        weight_decay=parsed.weight_decay,
-        itr=parsed.itr,
-        itr_idx=parsed.itr_start,
-        label_smoothing=parsed.label_smoothing,
-        extra_tags=extra_tags,
-    )
+    workspace = cli_run.build_workspace(parsed, paths, itr_idx=parsed.itr_start)
     return workspace.checkpoint_path
 
 

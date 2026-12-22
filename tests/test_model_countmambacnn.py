@@ -364,7 +364,10 @@ def test_prefix_mask_mode_encapsulated_in_countmambacnn_and_hook_fallback() -> N
     out2 = out.detach().clone().requires_grad_(True)
     with torch.no_grad():
         out2[:, 1:] = float("nan")
-    loss_tensor = ModelHooks(probe_tensor, num_tabs=1).compute_train_loss(out2, labels, padding_mask=in_mask)
+    hooks_tensor = ModelHooks(probe_tensor, num_tabs=1)
+    # 5. 验证 ModelHooks 在 __init__ 期一次性绑定钩子：后续移除模型属性不影响已绑定的钩子
+    probe_tensor.output_valid_mask = None  # type: ignore[assignment]
+    loss_tensor = hooks_tensor.compute_train_loss(out2, labels, padding_mask=in_mask)
     assert probe_tensor.calls == 1
     assert torch.isfinite(loss_tensor)
 

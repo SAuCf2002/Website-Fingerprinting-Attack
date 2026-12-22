@@ -195,13 +195,20 @@ def build_model(
     }
 
     if model_kwargs:
-        unsupported = sorted(key for key in model_kwargs if key not in signature.parameters)
+        valid_params = {
+            name
+            for name, param in signature.parameters.items()
+            if name != "self"
+            and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        }
+        unsupported = sorted(key for key in model_kwargs if key not in valid_params)
         if unsupported:
             raise ValueError(
                 f"Model {model_name!r} does not accept model_kwargs {unsupported}; "
-                f"supported parameters: {sorted(p for p in signature.parameters if p != 'self')}."
+                f"supported parameters: {sorted(valid_params)}."
             )
         try:
+            # 某些模型可能含仅在 TYPE_CHECKING 下定义的前向注解，解析失败时回退为单参数原始注解/默认值推断
             type_hints = get_type_hints(model_cls.__init__)
         except Exception:
             type_hints = {}

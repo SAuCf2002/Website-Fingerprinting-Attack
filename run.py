@@ -192,6 +192,46 @@ def _build_engine_config(
     )
 
 
+def build_workspace(
+    args: argparse.Namespace,
+    paths: ProjectPaths,
+    *,
+    itr_idx: int,
+    extra_tags: Sequence[str] | None = None,
+) -> RunWorkspace:
+    """根据已解析的 CLI 参数与路径快照构造确定性 `RunWorkspace`（单一事实来源）。
+
+    使用时机：
+        由 `main()` 在每次迭代循环中调用，并由 `run_configs/launcher.py` 复用以推导
+        多阶段串联时前置阶段的确定性 `checkpoint_path`。
+
+    参数：
+        args (argparse.Namespace): `build_parser().parse_args(...)` 的输出。
+        paths (ProjectPaths): 由 `resolve_project_paths` 解析的项目根目录。
+        itr_idx (int): 当前迭代序号（从 `itr_start` 起）。
+        extra_tags (Sequence[str] | None): 可选预计算标签元组；为 None 时从 `args.model_arg` 推导。
+
+    返回：
+        RunWorkspace: 绑定到确定性实验目录的工作区实例。
+    """
+    resolved_tags = (
+        format_model_arg_tags(parse_model_args(args.model_arg))
+        if extra_tags is None
+        else extra_tags
+    )
+    return RunWorkspace.from_params(
+        paths,
+        model=args.model,
+        dataset_id=args.dataset_id,
+        description=args.description,
+        weight_decay=args.weight_decay,
+        itr=args.itr,
+        itr_idx=itr_idx,
+        label_smoothing=args.label_smoothing,
+        extra_tags=resolved_tags,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
     """统一 CLI 主入口：解析参数、配置设备与路径，并按迭代执行训练/测试闭环。
 
@@ -224,17 +264,7 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
         itr_seed = args.seed + itr_idx
         set_seed(itr_seed, use_cuda=use_cuda)
 
-        workspace = RunWorkspace.from_params(
-            paths,
-            model=args.model,
-            dataset_id=args.dataset_id,
-            description=args.description,
-            weight_decay=args.weight_decay,
-            itr=args.itr,
-            itr_idx=itr_idx,
-            label_smoothing=args.label_smoothing,
-            extra_tags=extra_tags,
-        )
+        workspace = build_workspace(args, paths, itr_idx=itr_idx, extra_tags=extra_tags)
 
         with workspace.capture_logs(enabled=args.redirect_output_to_checkpoint):
             # 按 #10 架构清理约定：在日志重定向后内联打印排序后的参数键值对用于运行留痕

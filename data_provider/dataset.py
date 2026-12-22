@@ -31,6 +31,14 @@ class TensorLayout:
     使用时机：
         用于参数化 `FeatureDataset` 的期望维度与时间/通道轴索引，使 3D `MTAF` `(N, L, C)`
         与 4D `HolmesTAF` `(N, 3, 2, L)` 共享同一套懒打开、分块缓存、多进程安全的只读 HDF5 实现。
+
+    参数：
+        ndim (int): 批量特征张量 `X`（含样本维 0）的总维度数，必须 `>= 2`。
+        time_axis (int): 时间步轴在 `X` 中的维度索引，范围 `[1, ndim - 1]`。
+        channel_axis (int): 特征通道轴在 `X` 中的维度索引，范围 `[1, ndim - 1]` 且不得与 `time_axis` 相同。
+
+    返回：
+        None: 构造期若维度或轴索引越界/冲突，在 `__post_init__` 抛出 `ValueError`。
     """
 
     ndim: int
@@ -303,7 +311,7 @@ class FeatureDataset(Dataset):
 
         返回：
             tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-                - `feature`: `float32` 张量，形状 `(seq_len, num_channels)`；
+                - `feature`: `float32` 张量，形状与 `metadata.feature_shape` 一致（如 3D `(seq_len, num_channels)` 或 4D `(3, 2, seq_len)`）；
                 - `label`: 单标签为 0 维 `int64` 标量张量，多标签为 `(num_class,)` `float32` 张量；
                 - `padding_mask`: `bool` 张量，形状 `(seq_len,)`，有效前缀位置为 True，其余为 False。
         """
