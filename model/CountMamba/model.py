@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from engine.hooks import normalize_classification_targets
 from engine.prefix_supervision import compute_masked_prefix_loss, downsample_padding_mask
-from model.CountMamba.mamba2 import Mamba2Block
+from model.CountMamba.backbone import Mamba2Block
 from model.CountMamba.stem import (
     CausalCNN,
     LocalProfiling,
@@ -258,6 +258,7 @@ class Model(nn.Module):
             return self.fc(feat)
 
         # 原生实现按最后有效原始列的 floor((len - 1) / 6) 截断前缀并做均值池化
+        # （多标签分支沿用旧版 // 6 并 clamp 至 l_out - 1，以保持与既有权重数值一致）
         aggregate_index = torch.div(
             mask.sum(dim=1).long() - 1,
             PATCH_STRIDE_SINGLE_LABEL,

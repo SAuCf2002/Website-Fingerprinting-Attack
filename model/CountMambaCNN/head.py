@@ -1,4 +1,4 @@
-"""CountMambaCNN 双分支融合分类头（`HeadARES`）。"""
+"""CountMambaCNN 双分支融合分类头（`FusionHead`）。"""
 from __future__ import annotations
 
 import torch
@@ -10,7 +10,7 @@ def masked_avg_pool(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """在有效特征掩码上执行时间维加权平均池化：`(B, C, L) -> (B, C)`。
 
     使用时机：
-        常规评估模式（`early_stage=False`）下由 `HeadARES.forward` 调用。
+        常规评估模式（`early_stage=False`）下由 `FusionHead.forward` 调用。
 
     参数：
         x (torch.Tensor): 融合特征张量，形状 `(B, C, L)`。
@@ -24,7 +24,7 @@ def masked_avg_pool(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return (x * m).sum(dim=-1) / denom
 
 
-class HeadARES(nn.Module):
+class FusionHead(nn.Module):
     """拼接 CNN 与 Mamba3 分支并通过 1×1 卷积融合后执行分类预测。
 
     使用时机：

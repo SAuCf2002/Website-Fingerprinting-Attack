@@ -18,10 +18,9 @@ from model.CountMambaCNN.attention import (
     CrossChannelAttention,
     PrefixOneCrossChannelAttention,
 )
-from model.CountMambaCNN.cnn import CNNBranch, ChannelLayerNorm1d, cnn_step, conv_step
-from model.CountMambaCNN.downsample import CNNDown
-from model.CountMambaCNN.head import HeadARES
-from model.CountMambaCNN.mamba3 import Mamba3
+from model.CountMambaCNN.backbone import Mamba3
+from model.CountMambaCNN.cnn import CNNBranch, CNNDown, ChannelLayerNorm1d, cnn_step, conv_step
+from model.CountMambaCNN.head import FusionHead
 from model.CountMambaCNN.stem import CountStem, get_1d_sincos_pos_embed
 
 MAX_SEQ_LEN = 8192
@@ -281,26 +280,26 @@ class Model(nn.Module):
                 mamba_factory=mamba_factory,
             ),
         ])
-        self.head = HeadARES(STAGE2_DIM, num_class, dropout, norm_layer=ChannelLayerNorm1d)
+        self.head = FusionHead(STAGE2_DIM, num_class, dropout, norm_layer=ChannelLayerNorm1d)
         self._stream_state: dict[str, Any] | None = None
 
-    def feature_mask_MC(self, mask: torch.Tensor, feature_count: int) -> torch.Tensor:
+    def output_valid_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor:
         """将输入级有效掩码 `(B, L)` 映射为输出级特征步有效掩码 `(B, feature_count)`。
 
         使用时机：
             前向池化与 `compute_train_loss`（K50 前缀监督）时调用。
 
         参数：
-            mask (torch.Tensor): 输入级布尔/数值有效掩码，形状 `(B, L)`。
+            padding_mask (torch.Tensor): 输入级布尔/数值有效掩码，形状 `(B, L)`。
             feature_count (int): 下采样后的输出时间步长度。
 
         返回：
             torch.Tensor: 输出级布尔有效掩码，形状 `(B, feature_count)`。
         """
-        lengths = mask.gt(0).sum(dim=1)
+        lengths = padding_mask.gt(0).sum(dim=1)
         # 因果模式在 8, 24, 40, ... 发射；全局模式按零填充前缀槽位计数
         valid_count = (lengths // 8 + 1) // 2 if self.causal else (lengths + 15) // 16
-        return torch.arange(feature_count, device=mask.device).unsqueeze(0) < valid_count.unsqueeze(1)
+        return torch.arange(feature_count, device=padding_mask.device).unsqueeze(0) < valid_count.unsqueeze(1)
 
     def forward(
         self,
@@ -354,7 +353,7 @@ class Model(nn.Module):
         mamba = features + self.pos_embed[:, : features.shape[-1]].transpose(1, 2)
         for stage in self.stages:
             cnn, mamba = stage(cnn, mamba)
-        feature_mask = self.feature_mask_MC(valid, cnn.shape[-1])
+        feature_mask = self.output_valid_mask(valid, cnn.shape[-1])
         return self.head(
             cnn,
             mamba,
@@ -370,7 +369,7 @@ class Model(nn.Module):
         padding_mask: torch.Tensor,
         label_smoothing: float | None = None,
     ) -> torch.Tensor:
-        """计算 CountMambaCNN 训练损失：直接将 `feature_mask_MC` 传入通用 K50 损失。
+        """计算 CountMambaCNN 训练损失：直接将 `output_valid_mask` 传入通用 K50 损失。
 
         使用时机：
             由 `engine.hooks.ModelHooks.compute_train_loss` 自动分发调用。
@@ -386,7 +385,7 @@ class Model(nn.Module):
         """
         smoothing = self.label_smoothing if label_smoothing is None else float(label_smoothing)
         if outputs.ndim == 3:
-            valid_mask = self.feature_mask_MC(padding_mask, outputs.shape[1])
+            valid_mask = self.output_valid_mask(padding_mask, outputs.shape[1])
             return compute_masked_prefix_loss(
                 outputs,
                 labels,
