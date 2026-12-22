@@ -247,6 +247,11 @@ def test_countmambacnn_causal_variable_lengths_external_states_and_guards() -> N
     global_model = _make_model(seq_len=65, wtcm_num_rows=17, count_attention_pools="16,4").eval()
     with pytest.raises(RuntimeError, match="1,1"):
         global_model.step(torch.randn(1, 8, 17))
+    with pytest.raises(RuntimeError, match="non-causal"):
+        global_model.stages[0].crosschannelattention.step(
+            torch.randn(1, 256),
+            torch.randn(1, 256),
+        )
 
 
 def test_countmambacnn_causal_backward_and_k50_prefix_loss() -> None:

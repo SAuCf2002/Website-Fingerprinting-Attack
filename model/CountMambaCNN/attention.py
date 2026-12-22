@@ -123,6 +123,32 @@ class CrossChannelAttention(nn.Module):
         y_mamba = torch.einsum("bxy,bxl->byl", w_mamba, x_cnn) + x_mamba
         return y_cnn, y_mamba
 
+    def step(
+        self,
+        x_cnn: torch.Tensor,
+        x_mamba: torch.Tensor,
+        state: tuple | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple]:
+        """禁止在非因果全局池化模式下执行流式 `step()` 推理。
+
+        使用时机：
+            仅用于显式拦截误调用；当池化 bin 数 `k != 1` 时，自适应池化依赖未来全局统计量，
+            不具备严格因果性，必须改用 `count_attention_pools=(1, 1)`。
+
+        参数：
+            x_cnn (torch.Tensor): 当前步 CNN 分支特征。
+            x_mamba (torch.Tensor): 当前步 Mamba 分支特征。
+            state (tuple | None): 未使用的占位状态参数。
+
+        返回：
+            tuple[torch.Tensor, torch.Tensor, tuple]: 不返回，始终抛出 `RuntimeError`。
+        """
+        del x_cnn, x_mamba, state
+        raise RuntimeError(
+            "CrossChannelAttention.step() is unavailable for non-causal global pooling "
+            "(only count_attention_pools=(1, 1) supports strictly causal step())."
+        )
+
 
 class PrefixOneChannelAttention(ChannelAttention):
     """严格因果 `k=1` 前缀通道注意力（支持整段与 O(1) 状态增量 `step()`）。
