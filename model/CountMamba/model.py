@@ -1,7 +1,8 @@
 """CountMamba 自包含网络主定义。
 
-遵循 ADR-0001（零跨模型导入、零顶层共享层依赖）与 ADR-0003（保留全部 60 个已有权重键名），
-并通过 `engine.prefix_supervision` 复用通用 K50 前缀监督机制。
+遵循 ADR-0001（零跨模型导入、零顶层共享层依赖、零反向依赖 `engine/`）与
+ADR-0003（保留全部 60 个已有权重键名），并通过类属性 `prefix_supervision_samples`
+交由 `engine.hooks.ModelHooks` 单向适配通用 K50 前缀监督。
 """
 from __future__ import annotations
 
@@ -10,10 +11,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from engine.hooks import normalize_classification_targets
-from engine.prefix_supervision import compute_masked_prefix_loss, downsample_padding_mask
 from model.CountMamba.backbone import Mamba2Block
 from model.CountMamba.stem import (
     CausalCNN,
@@ -66,9 +64,11 @@ class Model(nn.Module):
     使用时机：
         由统一引擎通过 `model.get_model_class("CountMamba")` 按显式元数据实例化。
         单标签输入 `(B, L, C)` 时，`L` 需能被 6 整除（如默认 `2700 x 8`）；
-        `early_stage=True` 且处于训练态时返回 `(B, L_out, num_class)` 并由
-        `compute_train_loss` 钩子自动接入通用 K50 前缀监督损失。
+        `early_stage=True` 且处于训练态时返回 `(B, L_out, num_class)`，由
+        `engine.hooks.ModelHooks` 读取 `prefix_supervision_samples` 自动接入 K50 前缀监督。
     """
+
+    prefix_supervision_samples: int = PREFIX_SUPERVISION_SAMPLES
 
     def __init__(
         self,
@@ -77,7 +77,6 @@ class Model(nn.Module):
         num_channels: int = 8,
         num_tabs: int = 1,
         early_stage: bool = True,
-        label_smoothing: float = 0.0,
         *,
         block_factory: Callable[[int, int, int], nn.Module] | None = None,
     ) -> None:
@@ -89,7 +88,6 @@ class Model(nn.Module):
             num_channels (int): TAM 输入行数 / 通道数（默认 `8`）。
             num_tabs (int): 标签页数；`1` 为单标签（`CausalCNN`），`>1` 为多标签（`LocalProfiling`）。
             early_stage (bool): 训练期是否输出逐时间步 logits 以启用 K50 前缀监督，默认 `True`。
-            label_smoothing (float): K50 前缀损失与训练损失的标签平滑系数，默认 `0.0`。
             block_factory (Callable[[int, int, int], nn.Module] | None): 可选 Mamba2 块工厂
                 （仅供无 GPU 单元测试注入替身块；默认使用 `Mamba2Block`）。
 
@@ -109,7 +107,6 @@ class Model(nn.Module):
         self.num_channels = num_channels
         self.num_tabs = num_tabs
         self.early_stage = early_stage
-        self.label_smoothing = float(label_smoothing)
 
         if self.num_tabs == 1:
             if seq_len % PATCH_STRIDE_SINGLE_LABEL != 0:
@@ -267,52 +264,6 @@ class Model(nn.Module):
         prefix_mask = torch.arange(l_out, device=feat.device).unsqueeze(0) <= aggregate_index.unsqueeze(1)
         pooled = (feat * prefix_mask.unsqueeze(-1)).sum(dim=1) / prefix_mask.sum(dim=1, keepdim=True).clamp(min=1)
         return self.fc(pooled)
-
-    def compute_train_loss(
-        self,
-        outputs: torch.Tensor,
-        labels: torch.Tensor,
-        *,
-        padding_mask: torch.Tensor,
-        label_smoothing: float | None = None,
-    ) -> torch.Tensor:
-        """计算 CountMamba 训练损失：3D 序列输出自动复用通用 K50 有效掩码前缀损失。
-
-        使用时机：
-            由 `engine.hooks.ModelHooks.compute_train_loss` 自动分发调用。
-
-        参数：
-            outputs (torch.Tensor): 模型训练前向输出，`(B, L_out, C)` 或 `(B, C)`。
-            labels (torch.Tensor): 真实标签；单标签 `(B,)` / `(B, 1)`，多标签 `(B, C)`。
-            padding_mask (torch.Tensor): 输入级布尔有效掩码 `(B, L_in)`。
-            label_smoothing (float | None): 可选外部标签平滑覆盖值；为 None 时使用构造默认值。
-
-        返回：
-            torch.Tensor: 可反向传播的标量训练损失张量。
-        """
-        smoothing = self.label_smoothing if label_smoothing is None else float(label_smoothing)
-        if outputs.ndim == 3:
-            valid_mask = downsample_padding_mask(padding_mask, outputs.shape[1])
-            return compute_masked_prefix_loss(
-                outputs,
-                labels,
-                valid_mask,
-                num_samples=PREFIX_SUPERVISION_SAMPLES,
-                num_tabs=self.num_tabs,
-                label_smoothing=smoothing,
-            )
-
-        is_multitab = self.num_tabs > 1
-        target = normalize_classification_targets(
-            labels,
-            device=outputs.device,
-            is_multitab=is_multitab,
-            label_smoothing=smoothing,
-        )
-        logits = outputs.float()
-        if is_multitab:
-            return F.multilabel_soft_margin_loss(logits, target)
-        return F.cross_entropy(logits, target, label_smoothing=smoothing)
 
     def reset_step_cache(self) -> None:
         """重置单标签流式增量推理缓存。

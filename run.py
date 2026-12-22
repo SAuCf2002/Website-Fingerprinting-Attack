@@ -109,6 +109,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="在线前缀采样最小有效长度下限（仅在 --prefix_sampling True 时生效）",
     )
+    parser.add_argument(
+        "--prefix_mask_mode",
+        type=str,
+        default="padding",
+        choices=("padding", "valid"),
+        help="3D 前缀监督有效掩码模式：padding（默认，通用下采样 padding_mask）或 valid（调用模型 output_valid_mask）；因果模型自动固定为 valid",
+    )
 
     # DataLoader 与评估选项
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader 子进程数")
@@ -212,6 +219,7 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
             max_samples=args.max_samples,
             prefix_sampling=args.prefix_sampling,
             min_prefix_len=args.min_prefix_len,
+            prefix_mask_mode=args.prefix_mask_mode,
         )
         if args.is_training
         else None

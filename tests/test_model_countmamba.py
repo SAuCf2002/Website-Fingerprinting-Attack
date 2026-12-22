@@ -109,7 +109,9 @@ def test_countmamba_state_dict_has_exact_60_keys_and_strict_roundtrip(tmp_path: 
 
 
 def test_countmamba_k50_prefix_loss_and_padding_isolation() -> None:
-    """验证 CountMamba 训练态输出 3D 序列并复用 K50 掩码损失，padding 位置零梯度泄露。"""
+    """验证 CountMamba 经 ModelHooks 单向接入 K50 掩码损失，且模型零反向导入 engine。"""
+    from engine.hooks import ModelHooks
+
     model_cls = get_model_class("CountMamba")
     model = model_cls(
         num_class=7,
@@ -117,9 +119,10 @@ def test_countmamba_k50_prefix_loss_and_padding_isolation() -> None:
         num_channels=8,
         num_tabs=1,
         early_stage=True,
-        label_smoothing=0.1,
         block_factory=_FakeMamba2Block,
     )
+    assert model.prefix_supervision_samples == 50
+    assert not hasattr(model, "compute_train_loss")
     model.train()
 
     x = torch.randn(2, 120, 8)
@@ -131,12 +134,13 @@ def test_countmamba_k50_prefix_loss_and_padding_isolation() -> None:
     outputs = model(x, mask)
     assert outputs.shape == (2, 20, 7)
 
-    # 在无效输出时间步注入 NaN，校验 K50 损失仍有限且对无效步梯度严格为 0
+    # 在无效输出时间步注入 NaN，校验经 ModelHooks（默认 padding 模式）计算 K50 损失仍有限且零泄露
     poisoned = outputs.detach().clone().requires_grad_(True)
     with torch.no_grad():
         poisoned[0, 6:] = float("nan")
         poisoned[1, 12:] = float("nan")
-    loss = model.compute_train_loss(poisoned, labels, padding_mask=mask)
+    hooks = ModelHooks(model, num_tabs=1, label_smoothing=0.1)
+    loss = hooks.compute_train_loss(poisoned, labels, padding_mask=mask)
     assert torch.isfinite(loss)
     loss.backward()
     assert poisoned.grad is not None

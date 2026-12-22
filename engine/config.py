@@ -39,6 +39,7 @@ class TrainConfig:
     max_samples: int | float | None
     prefix_sampling: bool
     min_prefix_len: int
+    prefix_mask_mode: str
 
     def __post_init__(self) -> None:
         if self.gradient_accumulation_steps < 1:
@@ -47,6 +48,10 @@ class TrainConfig:
             )
         if self.min_prefix_len < 1:
             raise ValueError(f"min_prefix_len must be >= 1, got {self.min_prefix_len}.")
+        if self.prefix_mask_mode not in ("padding", "valid"):
+            raise ValueError(
+                f"prefix_mask_mode must be 'padding' or 'valid', got {self.prefix_mask_mode!r}."
+            )
 
 
 @dataclass(frozen=True)

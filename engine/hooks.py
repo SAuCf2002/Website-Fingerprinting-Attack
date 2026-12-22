@@ -150,6 +150,7 @@ class ModelHooks:
         *,
         num_tabs: int,
         label_smoothing: float = 0.0,
+        prefix_mask_mode: str = "padding",
     ) -> None:
         """初始化模型钩子适配器与默认分类损失模块。
 
@@ -157,15 +158,51 @@ class ModelHooks:
             model (nn.Module): 待运行的 PyTorch 模型实例。
             num_tabs (int): 标签页数量（1 为单标签，>1 为多标签）。
             label_smoothing (float): 默认训练损失的标签平滑系数，纯评估模式默认为 0.0。
+            prefix_mask_mode (str): 3D 前缀监督有效掩码模式：`'padding'`（默认，通用下采样）
+                或 `'valid'`（优先调用模型 `output_valid_mask`）；因果模型（`model.causal=True`）
+                自动强制使用 `output_valid_mask`。
 
         返回：
             None
         """
+        if prefix_mask_mode not in ("padding", "valid"):
+            raise ValueError(
+                f"prefix_mask_mode must be 'padding' or 'valid', got {prefix_mask_mode!r}."
+            )
         self._model = model
+        self._prefix_mask_mode = prefix_mask_mode
         self._default_loss = ClassificationLoss(
             num_tabs=num_tabs,
             label_smoothing=label_smoothing,
         )
+
+    def _resolve_prefix_valid_mask(
+        self,
+        padding_mask: torch.Tensor,
+        out_len: int,
+    ) -> torch.Tensor:
+        """为 3D 前缀监督解析输出级布尔有效掩码 `(B, out_len)`。
+
+        使用时机：
+            内部辅助方法，由 `compute_train_loss` 在处理声明了 `prefix_supervision_samples`
+            的 3D 序列模型输出时调用。
+
+        参数：
+            padding_mask (torch.Tensor): 输入级布尔有效掩码 `(B, L_in)`。
+            out_len (int): 模型 3D 输出的时间步长度 `L_out`。
+
+        返回：
+            torch.Tensor: 与输出长度对齐的布尔有效掩码 `(B, out_len)`。
+        """
+        from engine.prefix_supervision import downsample_padding_mask
+
+        output_valid_mask_fn = getattr(self._model, "output_valid_mask", None)
+        is_causal = bool(getattr(self._model, "causal", False))
+        # 因果模式下（如 CountMambaCNN 1/1）固定使用模型自带 output_valid_mask，避免监督未发射槽位；
+        # 非因果模式默认使用通用 padding_mask 下采样，显式 --prefix_mask_mode valid 时再适配 output_valid_mask。
+        if callable(output_valid_mask_fn) and (is_causal or self._prefix_mask_mode == "valid"):
+            return output_valid_mask_fn(padding_mask, out_len)
+        return downsample_padding_mask(padding_mask, out_len)
 
     def compute_train_loss(
         self,
@@ -173,7 +210,7 @@ class ModelHooks:
         labels: torch.Tensor,
         padding_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """计算单批训练损失（优先委托模型 `compute_train_loss` 钩子，否则走默认损失）。
+        """计算单批训练损失（自定义损失钩子 > 声明式 3D K50 前缀监督 > 默认 2D 分类损失）。
 
         使用时机：
             训练循环每次前向传播结束后调用。
@@ -197,6 +234,25 @@ class ModelHooks:
                     label_smoothing=self._default_loss.label_smoothing,
                 )
             return hook(outputs, labels, padding_mask=padding_mask)
+
+        prefix_k = getattr(self._model, "prefix_supervision_samples", None)
+        if (
+            prefix_k is not None
+            and isinstance(outputs, torch.Tensor)
+            and outputs.ndim == 3
+        ):
+            from engine.prefix_supervision import compute_masked_prefix_loss
+
+            valid_mask = self._resolve_prefix_valid_mask(padding_mask, outputs.shape[1])
+            return compute_masked_prefix_loss(
+                outputs,
+                labels,
+                valid_mask,
+                num_samples=int(prefix_k),
+                num_tabs=self._default_loss.num_tabs,
+                label_smoothing=self._default_loss.label_smoothing,
+            )
+
         return self._default_loss.train_loss(outputs, labels)
 
     def compute_eval_loss(

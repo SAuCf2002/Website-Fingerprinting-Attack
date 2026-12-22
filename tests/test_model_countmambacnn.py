@@ -260,24 +260,42 @@ def test_countmambacnn_causal_variable_lengths_external_states_and_guards() -> N
 
 
 def test_countmambacnn_causal_backward_and_k50_prefix_loss() -> None:
-    """验证因果模式下 K50 前缀损失可完整反向传播且所有参数均获有限梯度、padding 零泄露。"""
+    """验证因果模式下 ModelHooks 强制使用 output_valid_mask，且 K50 反向传播所有参数获有限梯度。"""
+    from engine.hooks import ModelHooks
+
     model = _make_model(
         seq_len=65,
         wtcm_num_rows=18,
         count_attention_pools="1,1",
         count_pre_ln=True,
     )
+    assert model.prefix_supervision_samples == 50
+    assert not hasattr(model, "compute_train_loss")
     model.train()
+
+    # 长度 17：通用 padding 下采样为 (17+15)//16=2，而因果模式仅发射 1 步 (17//8+1)//2=1；
+    # 即使 prefix_mask_mode="padding"，因果模式仍必须强制走 output_valid_mask 隔离第 2 槽位！
     x = torch.randn(2, 48, 18)
     mask = torch.zeros(2, 48, dtype=torch.bool)
-    mask[0, :24] = True
+    mask[0, :17] = True
     mask[1, :48] = True
     labels = torch.tensor([0, 3], dtype=torch.long)
 
     outputs = model(x, mask)
     assert outputs.shape == (2, 3, 95)
 
-    loss = model.compute_train_loss(outputs, labels, padding_mask=mask)
+    hooks = ModelHooks(model, num_tabs=1, label_smoothing=0.05, prefix_mask_mode="padding")
+    poisoned = outputs.detach().clone().requires_grad_(True)
+    with torch.no_grad():
+        poisoned[0, 1:] = float("nan")
+    loss_isolated = hooks.compute_train_loss(poisoned, labels, padding_mask=mask)
+    assert torch.isfinite(loss_isolated)
+    loss_isolated.backward()
+    assert poisoned.grad is not None
+    assert torch.equal(poisoned.grad[0, 1:], torch.zeros_like(poisoned.grad[0, 1:]))
+
+    # 正常全链路反向传播
+    loss = hooks.compute_train_loss(outputs, labels, padding_mask=mask)
     assert torch.isfinite(loss)
     loss.backward()
     missing = [
@@ -285,6 +303,64 @@ def test_countmambacnn_causal_backward_and_k50_prefix_loss() -> None:
         if p.grad is None or not torch.isfinite(p.grad).all()
     ]
     assert missing == []
+
+
+def test_prefix_mask_mode_padding_default_and_valid_opt_in() -> None:
+    """验证非因果模型默认使用 padding_mask 下采样，显式 prefix_mask_mode='valid' 时适配 output_valid_mask。"""
+    import run as cli_run
+    from engine.hooks import ModelHooks
+
+    parsed_default = cli_run.build_parser().parse_args(
+        ["--model", "CountMambaCNN", "--dataset_id", "SYN", "--is_training", "True"]
+    )
+    assert parsed_default.prefix_mask_mode == "padding"
+    parsed_valid = cli_run.build_parser().parse_args(
+        [
+            "--model",
+            "CountMambaCNN",
+            "--dataset_id",
+            "SYN",
+            "--is_training",
+            "True",
+            "--prefix_mask_mode",
+            "valid",
+        ]
+    )
+    assert parsed_valid.prefix_mask_mode == "valid"
+
+    class _CustomMaskModel(nn.Module):
+        prefix_supervision_samples = 50
+        causal = False
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.called = False
+
+        def output_valid_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor:
+            self.called = True
+            return torch.ones((padding_mask.shape[0], feature_count), dtype=torch.bool, device=padding_mask.device)
+
+    probe = _CustomMaskModel()
+    out = torch.randn(2, 4, 5)
+    labels = torch.tensor([0, 1])
+    mask = torch.ones(2, 16, dtype=torch.bool)
+
+    ModelHooks(probe, num_tabs=1, prefix_mask_mode="padding").compute_train_loss(out, labels, padding_mask=mask)
+    assert probe.called is False
+
+    ModelHooks(probe, num_tabs=1, prefix_mask_mode="valid").compute_train_loss(out, labels, padding_mask=mask)
+    assert probe.called is True
+
+
+def test_models_have_zero_reverse_engine_imports() -> None:
+    """守卫单向依赖约束：model/CountMamba 与 model/CountMambaCNN 源码中不得反向导入 engine。"""
+    root = Path(__file__).resolve().parent.parent / "model"
+    for pkg in ("CountMamba", "CountMambaCNN"):
+        for py_file in (root / pkg).glob("*.py"):
+            source = py_file.read_text(encoding="utf-8")
+            assert "from engine" not in source and "import engine" not in source, (
+                f"{py_file} must not reverse-import engine"
+            )
 
 
 def test_countmambacnn_global_and_causal_weights_are_mutually_loadable() -> None:

@@ -57,6 +57,7 @@ def make_train_config(**overrides) -> TrainConfig:
         max_samples=None,
         prefix_sampling=False,
         min_prefix_len=1,
+        prefix_mask_mode="padding",
     )
     params.update(overrides)
     return TrainConfig(**params)

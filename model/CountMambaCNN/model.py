@@ -12,9 +12,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from engine.prefix_supervision import compute_masked_prefix_loss
 from model.CountMambaCNN.attention import (
     CrossChannelAttention,
     PrefixAttentionState,
@@ -330,6 +328,8 @@ class Model(nn.Module):
         与 `count_attention_pools`（`16,4` 全局 vs `1,1` 严格因果流式）开关。
     """
 
+    prefix_supervision_samples: int = PREFIX_SUPERVISION_SAMPLES
+
     def __init__(
         self,
         num_class: int,
@@ -341,7 +341,6 @@ class Model(nn.Module):
         dropout: float = 0.1,
         droppath: float = 0.2,
         early_stage: bool = True,
-        label_smoothing: float = 0.05,
         num_tabs: int = 1,
         *,
         mamba_factory: Callable[[int], nn.Module] | None = None,
@@ -357,8 +356,7 @@ class Model(nn.Module):
             count_pre_ln (bool): 是否在 Mamba3 输入前启用 Pre-LayerNorm（`True`=133 keys，`False`=125 keys）。
             dropout (float): 分类头 Dropout 概率，默认 `0.1`。
             droppath (float): Mamba3 残差分支线性递增 DropPath 上界，默认 `0.2`。
-            early_stage (bool): 训练期是否输出 3D 逐时间步 logits 并启用 K50 前缀监督，默认 `True`。
-            label_smoothing (float): 训练损失标签平滑系数，默认 `0.05`。
+            early_stage (bool): 训练期是否输出 3D 逐时间步 logits 并由 `ModelHooks` 接入 K50 前缀监督，默认 `True`。
             num_tabs (int): 标签页数量（CountMambaCNN 仅支持单标签 `1`）。
             mamba_factory (Callable[[int], nn.Module] | None): 可选 Mamba3 替身工厂（仅供 CPU 单测）。
 
@@ -380,7 +378,6 @@ class Model(nn.Module):
         self.pre_ln = bool(count_pre_ln)
         self.input_rows = int(num_channels if wtcm_num_rows is None else wtcm_num_rows)
         self.early_stage = bool(early_stage)
-        self.label_smoothing = float(label_smoothing)
 
         # 严格保持 patch_embed / pos_embed / stages / head 键名结构不变
         self.patch_embed = CountStem(self.input_rows, causal=self.causal)
@@ -490,42 +487,6 @@ class Model(nn.Module):
             feature_mask,
             early_stage=(self.early_stage and self.training) or return_per_step,
         )
-
-    def compute_train_loss(
-        self,
-        outputs: torch.Tensor,
-        labels: torch.Tensor,
-        *,
-        padding_mask: torch.Tensor,
-        label_smoothing: float | None = None,
-    ) -> torch.Tensor:
-        """计算 CountMambaCNN 训练损失：直接将 `output_valid_mask` 传入通用 K50 损失。
-
-        使用时机：
-            由 `engine.hooks.ModelHooks.compute_train_loss` 自动分发调用。
-
-        参数：
-            outputs (torch.Tensor): 前向输出 logits，`(B, L_out, C)` 或 `(B, C)`。
-            labels (torch.Tensor): 真实单标签 `(B,)` 或 `(B, 1)`。
-            padding_mask (torch.Tensor): 输入级布尔有效掩码 `(B, L_in)`。
-            label_smoothing (float | None): 可选外部标签平滑覆盖值；为 None 时使用构造默认值。
-
-        返回：
-            torch.Tensor: 可反向传播的标量训练损失。
-        """
-        smoothing = self.label_smoothing if label_smoothing is None else float(label_smoothing)
-        if outputs.ndim == 3:
-            valid_mask = self.output_valid_mask(padding_mask, outputs.shape[1])
-            return compute_masked_prefix_loss(
-                outputs,
-                labels,
-                valid_mask,
-                num_samples=PREFIX_SUPERVISION_SAMPLES,
-                num_tabs=1,
-                label_smoothing=smoothing,
-            )
-        target = labels.to(outputs.device).long().reshape(-1)
-        return F.cross_entropy(outputs.float(), target, label_smoothing=smoothing)
 
     def reset_step_cache(self) -> None:
         """清空默认流式推理状态缓存。"""
