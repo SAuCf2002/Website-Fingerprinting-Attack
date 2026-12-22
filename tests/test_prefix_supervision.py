@@ -14,12 +14,12 @@ from conftest import (
     make_train_config as _make_train_config,
 )
 from data_provider import DatasetMetadata
-from engine import (
-    Engine,
+from engine import Engine
+from engine.prefix_supervision import (
     compute_masked_prefix_loss,
     downsample_padding_mask,
+    sample_batch_prefixes,
 )
-from engine.prefix_supervision import sample_batch_prefixes
 import run as cli_run
 from util.workspace import RunWorkspace
 

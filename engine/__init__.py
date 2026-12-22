@@ -1,23 +1,18 @@
-"""统一网站指纹训练与评估引擎包（唯一对外接缝）。
+"""统一网站指纹训练与评估引擎包（唯一运行时对外接缝）。
 
-对外仅暴露 `Engine`、`EngineConfig`、`TrainConfig` 以及模型无关前缀监督工具；
-内部按职责拆分为配置/构建（`config`）、模型钩子与默认分类损失（`hooks`）、
-通用前缀监督（`prefix_supervision`）、优化器（`optimizer`）、调度与早停（`scheduler`）、
-评估循环（`eval_loop`）、训练循环（`train_loop`）与生命周期编排（`engine`）。
+对外仅暴露 `Engine`、`EngineConfig`、`TrainConfig` 与 `TrainStats`；
+模型损失辅助函数（`compute_masked_prefix_loss`、`downsample_padding_mask`）
+位于 `engine.prefix_supervision` 独立接缝下，供模型 `compute_train_loss` 钩子按需导入。
 """
 from __future__ import annotations
 
 from engine.config import EngineConfig, TrainConfig
 from engine.engine import Engine
-from engine.prefix_supervision import (
-    compute_masked_prefix_loss,
-    downsample_padding_mask,
-)
+from engine.train_loop import TrainStats
 
 __all__ = [
     "Engine",
     "EngineConfig",
     "TrainConfig",
-    "compute_masked_prefix_loss",
-    "downsample_padding_mask",
+    "TrainStats",
 ]

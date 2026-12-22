@@ -9,7 +9,7 @@ import torch.nn as nn
 
 from data_provider import DatasetMetadata, FeatureDataBundle
 from engine.config import EngineConfig, build_model
-from engine.eval_loop import EvalResult, run_eval_loop
+from engine.eval_loop import EvalResult, LoopContext, run_eval_loop
 from engine.hooks import ModelHooks
 from engine.train_loop import TrainStats, run_train_loop
 from util.metrics import EvalMetrics, dump_probs
@@ -67,6 +67,14 @@ class Engine:
                 self.model,
                 num_tabs=self.metadata.num_tabs,
                 label_smoothing=0.0 if train_cfg is None else train_cfg.label_smoothing,
+            )
+            self._loop_ctx = LoopContext(
+                model=self.model,
+                device=self.device,
+                hooks=self._hooks,
+                metadata=self.metadata,
+                use_amp=config.use_amp,
+                train_loader_provider=self._data.get_or_open_eval_train_loader,
             )
         except Exception:
             # 模型构造或设备迁移失败时立即释放已打开的只读 HDF5 句柄
@@ -150,14 +158,11 @@ class Engine:
             raise RuntimeError("train() requires EngineConfig.train with TRAIN and VAL dataloaders.")
 
         return run_train_loop(
-            model=self.model,
+            self._loop_ctx,
             train_loader=train_loader,
             validate_fn=self._evaluate_val,
             config=self.config,
             workspace=workspace,
-            metadata=self.metadata,
-            device=self.device,
-            hooks=self._hooks,
             pretrained_best_score=pretrained_best_score,
         )
 
@@ -176,15 +181,7 @@ class Engine:
         val_loader = self._data.val_loader
         if val_loader is None:
             raise RuntimeError("validate() requires a VAL dataloader (is_training=True).")
-        return run_eval_loop(
-            model=self.model,
-            loader=val_loader,
-            device=self.device,
-            hooks=self._hooks,
-            metadata=self.metadata,
-            use_amp=self.config.use_amp,
-            train_loader_provider=self._data.get_or_open_eval_train_loader,
-        )
+        return run_eval_loop(self._loop_ctx, loader=val_loader)
 
     def validate(self) -> EvalMetrics:
         """在验证集上评估当前模型并返回不可变 `EvalMetrics`。
@@ -220,15 +217,7 @@ class Engine:
         返回：
             EvalMetrics: 测试集强类型评估指标对象。
         """
-        eval_result = run_eval_loop(
-            model=self.model,
-            loader=self._data.test_loader,
-            device=self.device,
-            hooks=self._hooks,
-            metadata=self.metadata,
-            use_amp=self.config.use_amp,
-            train_loader_provider=self._data.get_or_open_eval_train_loader,
-        )
+        eval_result = run_eval_loop(self._loop_ctx, loader=self._data.test_loader)
 
         if self.config.dump_probs_path is not None:
             dump_probs(
