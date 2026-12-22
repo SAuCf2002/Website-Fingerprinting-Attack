@@ -17,19 +17,15 @@ from run_configs import awf as awf_launcher
 from run_configs import countmamba as countmamba_launcher
 from run_configs import countmambacnn as countmambacnn_launcher
 from run_configs import df as df_launcher
-<<<<<<< HEAD
+from run_configs import tiktok as tiktok_launcher
+from run_configs import tmwf as tmwf_launcher
+from run_configs import varcnn as varcnn_launcher
 from run_configs.launcher import (
     PROJECT_ROOT,
     LaunchStageSpec,
     ModelLaunchSpec,
     run_model_launcher,
 )
-=======
-from run_configs import tiktok as tiktok_launcher
-from run_configs import tmwf as tmwf_launcher
-from run_configs import varcnn as varcnn_launcher
-from run_configs.launcher import PROJECT_ROOT, ModelLaunchSpec, run_model_launcher
->>>>>>> 2f26010 (feat(models): migrate early baselines AWF, TikTok, VarCNN, ARES, and TMWF (#21, #22, #23, #24, #25))
 
 
 def test_df_launcher_emits_valid_run_cli_args_via_runner_seam() -> None:
