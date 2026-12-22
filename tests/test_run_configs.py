@@ -12,6 +12,8 @@ import sys
 import pytest
 
 import run
+from run_configs import countmamba as countmamba_launcher
+from run_configs import countmambacnn as countmambacnn_launcher
 from run_configs import df as df_launcher
 from run_configs.launcher import PROJECT_ROOT, ModelLaunchSpec, run_model_launcher
 
@@ -198,3 +200,36 @@ def test_invalid_launch_spec_and_empty_sweep_list_raise_value_error() -> None:
     )
     with pytest.raises(ValueError, match="must not be empty"):
         run_model_launcher(empty_sweep_spec, ["--dry-run"])
+
+
+@pytest.mark.parametrize(
+    ("launcher_mod", "expected_model", "expected_prefix"),
+    [
+        (countmamba_launcher, "CountMamba", True),
+        (countmambacnn_launcher, "CountMambaCNN", True),
+    ],
+)
+def test_countmamba_family_launchers_emit_valid_run_cli_args(
+    launcher_mod,
+    expected_model: str,
+    expected_prefix: bool,
+) -> None:
+    """验证 CountMamba / CountMambaCNN 启动器发出的命令可被 run.build_parser() 无误解析。"""
+    recorded: list[list[str]] = []
+    exit_code = launcher_mod.main(
+        ["--datasets", "SYN_DS", "--dry-run"],
+        runner=lambda cmd, _cwd: recorded.append(cmd),
+    )
+    assert exit_code == 0
+    assert recorded == []
+
+    exit_code = launcher_mod.main(
+        ["--datasets", "SYN_DS"],
+        runner=lambda cmd, _cwd: recorded.append(cmd),
+    )
+    assert exit_code == 0
+    assert len(recorded) == 1
+    parsed = run.build_parser().parse_args(recorded[0][2:])
+    assert parsed.model == expected_model
+    assert parsed.dataset_id == "SYN_DS"
+    assert parsed.prefix_sampling is expected_prefix
