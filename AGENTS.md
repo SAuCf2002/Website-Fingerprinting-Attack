@@ -29,7 +29,7 @@ The skills below set `disable-model-invocation: true`. At the end of a stage, re
 ## Core Conventions & References
 
 - **Workflow & clean-room migration**: Inspect the repo first, clarify scope before coding, and audit legacy remote references for simplification before implementing locally. See `docs/agents/workflow.md`.
-- **Coding standards**: Narrow explicit interfaces, single source of truth for defaults (`run.py`), GPU-first execution, read-only `.h5` datasets, readable naming with key-only remapping (ADR-0003), and Chinese docstrings/inline comments. See `CODING_STANDARDS.md`.
+- **Coding standards**: Narrow explicit interfaces, single source of truth for defaults (`run.py`), model-agnostic backbone seams (ADR-0004), GPU-first execution, read-only `.h5` datasets, readable naming with key-only remapping (ADR-0003), and Chinese docstrings/inline comments. See `CODING_STANDARDS.md`.
 - **Branch & authorization gates**: Develop on a non-`main` branch and merge via PR without bypassing branch protection. Pushing branches, creating/updating PRs, merging, and releasing require explicit user authorization; AI never merges PRs. See `docs/agents/pr.md`.
 - **Honest evidence**: Report only checks actually executed and their real results, alongside unverified items and reasons. AI self-checks do not substitute for user acceptance.
 - **Remote compute**: Local Windows is source-only; confirm the SSH host alias whenever unspecified before running remote tests or compute. See `docs/agents/remote-access.md`.
