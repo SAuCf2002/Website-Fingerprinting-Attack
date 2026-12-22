@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
@@ -31,7 +33,7 @@ def make_paths(tmp_path: Path) -> ProjectPaths:
     )
 
 
-def make_train_config(**overrides) -> TrainConfig:
+def make_train_config(**overrides: Any) -> TrainConfig:
     """显式组装完整 `TrainConfig`，仅按需覆盖测试关注的训练超参。
 
     参数：
@@ -40,7 +42,7 @@ def make_train_config(**overrides) -> TrainConfig:
     返回：
         TrainConfig: 不可变训练配置实例。
     """
-    params = dict(
+    base = TrainConfig(
         train_epochs=1,
         learning_rate=1e-3,
         weight_decay=0.0,
@@ -58,30 +60,29 @@ def make_train_config(**overrides) -> TrainConfig:
         prefix_sampling=False,
         min_prefix_len=1,
     )
-    params.update(overrides)
-    return TrainConfig(**params)
+    return replace(base, **overrides) if overrides else base
 
 
 def make_engine_config(
     dataset_root: Path,
     *,
     is_training: bool = True,
-    train_overrides: dict | None = None,
-    **overrides,
+    train_overrides: dict[str, Any] | None = None,
+    **overrides: Any,
 ) -> EngineConfig:
     """显式组装 `EngineConfig`（纯评估模式时 `train=None`）。
 
     参数：
         dataset_root (Path): 合成 Model Feature Dataset 所在目录。
         is_training (bool): 是否构造训练模式配置，默认 `True`。
-        train_overrides (dict | None): 训练模式下传递给 `make_train_config` 的覆盖参数。
+        train_overrides (dict[str, Any] | None): 训练模式下传递给 `make_train_config` 的覆盖参数。
         **overrides: 需要覆盖的 `EngineConfig` 字段键值。
 
     返回：
         EngineConfig: 不可变引擎配置实例。
     """
     train_cfg = make_train_config(**(train_overrides or {})) if is_training else None
-    params = dict(
+    base = EngineConfig(
         model="DF",
         dataset_root=dataset_root,
         data_type="MTAF",
@@ -92,8 +93,7 @@ def make_engine_config(
         dump_probs_path=None,
         train=train_cfg,
     )
-    params.update(overrides)
-    return EngineConfig(**params)
+    return replace(base, **overrides) if overrides else base
 
 
 def write_h5_split(
@@ -160,11 +160,13 @@ def create_synthetic_dataset(
         else:
             raise ValueError(f"Unsupported distribution: {distribution!r}.")
 
+        y: np.ndarray
         if num_tabs > 1:
-            y = np.zeros((num_samples, num_class), dtype=np.int64)
+            y_multi = np.zeros((num_samples, num_class), dtype=np.int64)
             for idx in range(num_samples):
                 for tab in range(num_tabs):
-                    y[idx, (idx + tab) % num_class] = 1
+                    y_multi[idx, (idx + tab) % num_class] = 1
+            y = y_multi
         else:
             y = np.arange(num_samples, dtype=np.int64) % num_class
 

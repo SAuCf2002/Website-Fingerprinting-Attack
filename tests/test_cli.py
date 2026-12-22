@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from conftest import create_synthetic_dataset
+
 import run
 
 
@@ -68,6 +69,7 @@ def test_cli_train_then_eval_end_to_end_with_log_redirection(tmp_path: Path) -> 
 def test_cli_model_arg_seam_coercion_extra_tags_lazy_import_and_fail_fast(tmp_path: Path) -> None:
     """验证通用 --model_arg 透传、类型自动转换、确定性 extra_tags、惰性导入及快速失败契约。"""
     import sys
+
     import pytest
 
     from data_provider import DatasetMetadata

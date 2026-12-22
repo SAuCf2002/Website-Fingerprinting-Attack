@@ -1,9 +1,9 @@
 """统一评估语义模块：收口单/多标签指标计算、强类型 `EvalMetrics`、micro-PR 曲线与概率导出。"""
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-import os
 from types import MappingProxyType
 
 import numpy as np
@@ -40,14 +40,14 @@ class EvalMetrics(Mapping[str, float]):
     """
 
     num_tabs: int
-    values: Mapping[str, float]
+    scores: Mapping[str, float]
 
     def __post_init__(self) -> None:
         if self.num_tabs < 1:
             raise ValueError(f"num_tabs must be >= 1, got {self.num_tabs}.")
-        # 复制并包装为只读视图，确保值对象在构造后彻底不可变
-        frozen_values = MappingProxyType({str(k): float(v) for k, v in self.values.items()})
-        object.__setattr__(self, "values", frozen_values)
+        # 复制并包装为只读视图，确保值对象在构造后彻底不可变（字段命名避免遮蔽 Mapping.values()）
+        frozen_scores = MappingProxyType({str(k): float(v) for k, v in self.scores.items()})
+        object.__setattr__(self, "scores", frozen_scores)
 
     @property
     def is_multitab(self) -> bool:
@@ -57,7 +57,7 @@ class EvalMetrics(Mapping[str, float]):
     @property
     def total_loss(self) -> float:
         """当前评估集的样本加权平均损失。"""
-        return self.values["total_loss"]
+        return self.scores["total_loss"]
 
     @property
     def primary_metric_name(self) -> str:
@@ -68,7 +68,7 @@ class EvalMetrics(Mapping[str, float]):
     def primary_score(self) -> float:
         """当前任务的主监控指标数值（用于早停与最佳权重选择）。"""
         key = "ap@num_tabs" if self.is_multitab else "f1"
-        return self.values[key]
+        return self.scores[key]
 
     def format_lines(self, decimals: int = 6) -> list[str]:
         """将当前指标格式化为对齐的报告/终端展示文本行。
@@ -85,30 +85,30 @@ class EvalMetrics(Mapping[str, float]):
         fmt = f".{decimals}f"
         if self.is_multitab:
             return [
-                f"P@{self.num_tabs}:      {self.values['p@num_tabs']:{fmt}}",
-                f"AP@{self.num_tabs}:     {self.values['ap@num_tabs']:{fmt}}",
+                f"P@{self.num_tabs}:      {self.scores['p@num_tabs']:{fmt}}",
+                f"AP@{self.num_tabs}:     {self.scores['ap@num_tabs']:{fmt}}",
             ]
         return [
-            f"Accuracy:  {self.values['accuracy']:{fmt}}",
-            f"Recall:    {self.values['recall']:{fmt}}",
-            f"Precision: {self.values['precision']:{fmt}}",
-            f"F1:        {self.values['f1']:{fmt}}",
-            f"TPR:       {self.values['tpr']:{fmt}}",
-            f"FPR:       {self.values['fpr']:{fmt}}",
+            f"Accuracy:  {self.scores['accuracy']:{fmt}}",
+            f"Recall:    {self.scores['recall']:{fmt}}",
+            f"Precision: {self.scores['precision']:{fmt}}",
+            f"F1:        {self.scores['f1']:{fmt}}",
+            f"TPR:       {self.scores['tpr']:{fmt}}",
+            f"FPR:       {self.scores['fpr']:{fmt}}",
         ]
 
     def as_dict(self) -> dict[str, float]:
         """导出为普通可变 `dict[str, float]` 副本（用于序列化或纯字典接口）。"""
-        return dict(self.values)
+        return dict(self.scores)
 
     def __getitem__(self, key: str) -> float:
-        return self.values[key]
+        return self.scores[key]
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self.values)
+        return iter(self.scores)
 
     def __len__(self) -> int:
-        return len(self.values)
+        return len(self.scores)
 
 
 def _to_numpy(arr) -> np.ndarray:
@@ -248,7 +248,7 @@ def compute_eval_metrics(
         results = topk_precision_ap(outputs, labels, max_k=max_k)
         return EvalMetrics(
             num_tabs=num_tabs,
-            values={
+            scores={
                 "total_loss": float(total_loss),
                 "p@num_tabs": results.get(f"p@{num_tabs}", 0.0),
                 "ap@num_tabs": results.get(f"ap@{num_tabs}", 0.0),
@@ -258,8 +258,8 @@ def compute_eval_metrics(
     probs = torch.nn.functional.softmax(outputs, dim=1)
     predictions = torch.argmax(probs, dim=1).cpu().numpy()
     labels_np = labels.flatten().cpu().numpy()
-    values = classification_metrics(predictions, labels_np, total_loss, resolved_classes)
-    return EvalMetrics(num_tabs=num_tabs, values=values)
+    scores = classification_metrics(predictions, labels_np, total_loss, resolved_classes)
+    return EvalMetrics(num_tabs=num_tabs, scores=scores)
 
 
 def dump_probs(

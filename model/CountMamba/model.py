@@ -7,7 +7,7 @@ ADR-0003（保留全部 60 个已有权重键名），并通过类属性 `prefix
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol, cast
 
 import torch
 import torch.nn as nn
@@ -27,6 +27,14 @@ DEPTH = 3
 DROP_PATH_RATE = 0.2
 PATCH_STRIDE_SINGLE_LABEL = 6
 PREFIX_SUPERVISION_SAMPLES = 50
+
+
+class _StreamingMambaBlock(Protocol):
+    """流式 Mamba2 块最小结构协议（供 `step()` 静态类型收窄，兼容替身块）。"""
+
+    def allocate_step_cache(self, batch_size: int) -> Any: ...
+
+    def step(self, u_t: torch.Tensor, state: Any) -> tuple[torch.Tensor, Any]: ...
 
 
 class DropPath(nn.Module):
@@ -279,6 +287,7 @@ class Model(nn.Module):
         """
         if self.num_tabs != 1:
             raise RuntimeError("CountMamba streaming only supports single-label models.")
+        assert isinstance(self.local_model, CausalCNN)
         self.local_model.reset_step_cache()
         self._mamba_states = None
         self._history_feature = None
@@ -300,6 +309,7 @@ class Model(nn.Module):
         """
         if self.num_tabs != 1:
             raise RuntimeError("CountMamba.step() only supports single-label models.")
+        assert isinstance(self.local_model, CausalCNN)
         batch_size = x_t.shape[0]
         device = x_t.device
 
@@ -309,7 +319,10 @@ class Model(nn.Module):
             return None
 
         if self._mamba_states is None:
-            self._mamba_states = [blk.allocate_step_cache(batch_size) for blk in self.blocks]
+            self._mamba_states = [
+                cast(_StreamingMambaBlock, blk).allocate_step_cache(batch_size)
+                for blk in self.blocks
+            ]
             self._history_feature = torch.zeros(
                 batch_size,
                 patch.shape[-1],
@@ -318,13 +331,19 @@ class Model(nn.Module):
             )
             cls_x = (self.cls_token.squeeze(1) + self.pos_embed[:, 0, :]).expand(batch_size, -1)
             for idx, (blk, drop) in enumerate(zip(self.blocks, self.droppaths)):
-                out, self._mamba_states[idx] = blk.step(cls_x, self._mamba_states[idx])
+                out, self._mamba_states[idx] = cast(_StreamingMambaBlock, blk).step(
+                    cls_x,
+                    self._mamba_states[idx],
+                )
                 cls_x = drop(out) + cls_x
 
         clip_index = min(self._patch_index, self.pos_embed.shape[1] - 2)
         patch = patch + self.pos_embed[:, 1 + clip_index, :]
         for idx, (blk, drop) in enumerate(zip(self.blocks, self.droppaths)):
-            out, self._mamba_states[idx] = blk.step(patch, self._mamba_states[idx])
+            out, self._mamba_states[idx] = cast(_StreamingMambaBlock, blk).step(
+                patch,
+                self._mamba_states[idx],
+            )
             patch = drop(out) + patch
 
         patch = self.fc_norm(patch.unsqueeze(1)).squeeze(1)

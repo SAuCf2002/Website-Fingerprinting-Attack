@@ -1,10 +1,10 @@
 """双格式 Checkpoint 加载器：透明支持纯 OrderedDict 与封装 dict（含 'model' 键）。"""
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Mapping
 import os
 import pickle
+from collections import OrderedDict
+from collections.abc import Mapping
 from typing import Any
 
 import torch

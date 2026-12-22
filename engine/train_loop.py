@@ -1,14 +1,13 @@
 """统一训练循环：封装学习率调度、CUDA AMP、梯度累积/裁剪、早停与最佳权重重载。"""
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import nullcontext
-from dataclasses import dataclass
 import math
 import os
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass
 
-import torch
 import torch.nn as nn
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader

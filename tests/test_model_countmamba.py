@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import importlib
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 import pytest
@@ -12,6 +13,9 @@ import torch.nn as nn
 
 from model import REGISTERED_MODELS, get_model_class
 from util.checkpoint import load_checkpoint_state_dict
+
+if TYPE_CHECKING:
+    from model.CountMamba.model import Model as CountMambaModel
 
 
 class _FakeMamba2Block(nn.Module):
@@ -156,14 +160,17 @@ def test_countmamba_multitab_and_validation_errors() -> None:
     with pytest.raises(ValueError, match="early-stage multi-label"):
         model_cls(num_class=5, seq_len=2700, num_tabs=2, early_stage=True, block_factory=_FakeMamba2Block)
 
-    mt_model = model_cls(
-        num_class=5,
-        seq_len=2700,
-        num_channels=8,
-        num_tabs=2,
-        early_stage=False,
-        block_factory=_FakeMamba2Block,
-    ).eval()
+    mt_model = cast(
+        "CountMambaModel",
+        model_cls(
+            num_class=5,
+            seq_len=2700,
+            num_channels=8,
+            num_tabs=2,
+            early_stage=False,
+            block_factory=_FakeMamba2Block,
+        ).eval(),
+    )
     x = torch.randn(2, 2700, 8)
     mask = torch.ones(2, 2700, dtype=torch.bool)
     with torch.no_grad():
@@ -176,13 +183,16 @@ def test_countmamba_multitab_and_validation_errors() -> None:
 def test_countmamba_single_label_streaming_step_outputs() -> None:
     """验证单标签 CountMamba `stream_forward()` 与逐列 `step()` 增量推进严格一致且每 6 列产出一次 logits。"""
     model_cls = get_model_class("CountMamba")
-    model = model_cls(
-        num_class=5,
-        seq_len=60,
-        num_channels=8,
-        num_tabs=1,
-        block_factory=_FakeMamba2Block,
-    ).eval()
+    model = cast(
+        "CountMambaModel",
+        model_cls(
+            num_class=5,
+            seq_len=60,
+            num_channels=8,
+            num_tabs=1,
+            block_factory=_FakeMamba2Block,
+        ).eval(),
+    )
     x = torch.randn(2, 24, 8)
     mask = torch.ones(2, 24, dtype=torch.bool)
     step_logits, step_confs, step_positions = model.stream_forward(x, mask)

@@ -5,8 +5,8 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -199,25 +199,25 @@ class FeatureDataset(Dataset):
                 f"Model Feature Dataset not found: expected {self._h5_path}."
             )
 
-        self._ensure_h5_open()
-        y_all = np.asarray(self._h5_file["y"][:])
-        last_all = np.asarray(self._h5_file["last_indexs"][:]) if "last_indexs" in self._h5_file else None
+        h5_file, x_dataset = self._ensure_h5_open()
+        y_all = np.asarray(h5_file["y"][:])
+        last_all = np.asarray(h5_file["last_indexs"][:]) if "last_indexs" in h5_file else None
 
-        if self._X.ndim != self._layout.ndim:
-            shape = self._X.shape
+        if x_dataset.ndim != self._layout.ndim:
+            shape = x_dataset.shape
             self.close()
             raise ValueError(
                 f"Expected {self._layout.ndim}D feature tensor X for layout {self._layout}, got shape {shape}."
             )
 
-        total_samples = int(self._X.shape[0])
+        total_samples = int(x_dataset.shape[0])
         if total_samples == 0:
             self.close()
             raise ValueError(f"Dataset split {self.flag} in {self.root_path} is empty.")
 
-        seq_len = int(self._X.shape[self._layout.time_axis])
-        num_channels = int(self._X.shape[self._layout.channel_axis])
-        feature_shape = tuple(int(dim) for dim in self._X.shape[1:])
+        seq_len = int(x_dataset.shape[self._layout.time_axis])
+        num_channels = int(x_dataset.shape[self._layout.channel_axis])
+        feature_shape = tuple(int(dim) for dim in x_dataset.shape[1:])
 
         if last_all is not None:
             if last_all.ndim != 1 or last_all.shape[0] != total_samples:
@@ -264,7 +264,7 @@ class FeatureDataset(Dataset):
         """
         return self._metadata
 
-    def _ensure_h5_open(self) -> None:
+    def _ensure_h5_open(self) -> tuple[Any, Any]:
         """按需打开底层只读 HDF5 文件句柄（兼容多进程 DataLoader 懒打开）。
 
         使用时机：
@@ -274,7 +274,7 @@ class FeatureDataset(Dataset):
             无
 
         返回：
-            None
+            tuple[Any, Any]: 已打开的 `(h5_file, X_dataset)` 二元组。
         """
         if self._h5_file is None:
             import h5py
@@ -288,6 +288,7 @@ class FeatureDataset(Dataset):
                 rdcc_nslots=200003,
             )
             self._X = self._h5_file["X"]
+        return self._h5_file, self._X
 
     def __getstate__(self) -> dict[str, Any]:
         """序列化前剥离不可跨进程传递的 HDF5 文件句柄，供子进程懒打开。"""
@@ -315,8 +316,8 @@ class FeatureDataset(Dataset):
                 - `label`: 单标签为 0 维 `int64` 标量张量，多标签为 `(num_class,)` `float32` 张量；
                 - `padding_mask`: `bool` 张量，形状 `(seq_len,)`，有效前缀位置为 True，其余为 False。
         """
-        self._ensure_h5_open()
-        raw_x = np.array(self._X[index], dtype=np.float32, copy=True)
+        _, x_dataset = self._ensure_h5_open()
+        raw_x = np.array(x_dataset[index], dtype=np.float32, copy=True)
         feature = torch.from_numpy(raw_x)
 
         if self._metadata.is_multitab:

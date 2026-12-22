@@ -1,8 +1,8 @@
 """CountMambaCNN 跨通道注意力（16/4 全局模式与 1/1 因果前缀模式）。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn

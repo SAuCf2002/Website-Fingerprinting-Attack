@@ -1,4 +1,6 @@
 """Contract tests for unified evaluation semantics (util.metrics: EvalMetrics, PR curves, dump_probs)."""
+from collections.abc import ValuesView
+
 import numpy as np
 import pytest
 import torch
@@ -6,8 +8,8 @@ import torch
 from util.metrics import (
     EvalMetrics,
     classification_metrics,
-    dump_probs,
     compute_eval_metrics,
+    dump_probs,
     micro_average_precision,
     micro_pr_curve,
     primary_metric_name,
@@ -86,6 +88,32 @@ def test_compute_eval_metrics_dispatches_single_and_multi_tab():
     assert mt_metrics["ap@num_tabs"] == pytest.approx(100.0)
     assert mt_metrics.format_lines(decimals=2) == ["P@2:      100.00", "AP@2:     100.00"]
     assert primary_metric_name(2) == "AP@2"
+
+
+def test_eval_metrics_mapping_protocol_and_immutability():
+    """验证单标签与多标签 EvalMetrics 完整遵循只读 Mapping 协议（含 values() 可调用视图）与不可变性。"""
+    single_logits = torch.tensor([[2.0, 0.5, -1.0], [0.1, 3.0, -0.5]])
+    single_labels = torch.tensor([0, 1])
+    single_metrics = compute_eval_metrics(single_logits, single_labels, 0.25, num_tabs=1)
+
+    mt_logits = torch.tensor([[3.0, 2.0, 0.1], [0.1, 3.0, 2.0]])
+    mt_labels = torch.tensor([[1, 1, 0], [0, 1, 1]])
+    mt_metrics = compute_eval_metrics(mt_logits, mt_labels, 0.5, num_tabs=2)
+
+    for metrics in (single_metrics, mt_metrics):
+        expected_dict = metrics.as_dict()
+        assert list(metrics.keys()) == list(expected_dict.keys())
+        values_view = metrics.values()
+        assert isinstance(values_view, ValuesView)
+        assert list(values_view) == list(expected_dict.values())
+        assert list(metrics.items()) == list(expected_dict.items())
+        assert dict(metrics) == expected_dict
+
+        # 只读 Mapping 与 frozen dataclass 均禁止原地修改
+        with pytest.raises(TypeError):
+            metrics["total_loss"] = 999.0  # type: ignore[index]
+        with pytest.raises(AttributeError):
+            metrics.num_tabs = 99  # type: ignore[misc]
 
 
 def test_pr_curve_and_average_precision():

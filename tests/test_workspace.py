@@ -1,14 +1,14 @@
 """Run Workspace 深模块（util.workspace）接缝契约测试。"""
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 import torch
 import torch.nn as nn
-
 from conftest import make_paths as _make_paths
+
 from util.metrics import EvalMetrics
 from util.workspace import RunSummary, RunWorkspace
 
@@ -115,6 +115,7 @@ def test_prepare_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp
     res_resume = ws_fresh.prepare_checkpoint(is_training=True, use_pretrained=True, num_tabs=1)
     assert res_resume.best_score == pytest.approx(0.88)
     assert res_resume.loaded_path == ws_fresh.checkpoint_path
+    assert res_resume.state_dict is not None
     for key, ref in expected.items():
         assert torch.equal(res_resume.state_dict[key], ref)
 
@@ -132,6 +133,7 @@ def test_prepare_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp
     assert res_finetune.best_score is None
     assert res_finetune.loaded_path == external_ckpt
     assert res_finetune.save_path == ws_fresh.checkpoint_path
+    assert res_finetune.state_dict is not None
     for key, ref in expected.items():
         assert torch.equal(res_finetune.state_dict[key], ref)
 
@@ -159,7 +161,7 @@ def test_record_result_and_read_best_metric_roundtrip(tmp_path: Path) -> None:
         setting=ws_single.setting,
         metrics=EvalMetrics(
             num_tabs=1,
-            values={
+            scores={
                 "total_loss": 0.12,
                 "accuracy": 0.95,
                 "recall": 0.94,
@@ -187,7 +189,7 @@ def test_record_result_and_read_best_metric_roundtrip(tmp_path: Path) -> None:
         setting=ws_multi.setting,
         metrics=EvalMetrics(
             num_tabs=3,
-            values={"total_loss": 0.30, "p@num_tabs": 82.5, "ap@num_tabs": 79.125},
+            scores={"total_loss": 0.30, "p@num_tabs": 82.5, "ap@num_tabs": 79.125},
         ),
         num_params=54321,
     )

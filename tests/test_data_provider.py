@@ -1,14 +1,14 @@
 """只读数据加载层契约测试（data_provider 接缝）。"""
 from __future__ import annotations
 
-from pathlib import Path
 import pickle
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
-
 from conftest import write_h5_split as _write_h5_split
+
 from data_provider import (
     DATASET_REGISTRY,
     DatasetMetadata,

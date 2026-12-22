@@ -1,8 +1,8 @@
 """三级路径解析契约：CLI 显式参数 > 环境变量 > 相对默认目录（不读取 .env 文件）。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
