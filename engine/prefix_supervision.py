@@ -202,10 +202,15 @@ def sample_batch_prefixes(
     offsets = torch.floor(torch.rand(batch_size, device=device) * span).long()
     cutoffs = torch.where(valid_lens > 1, lower_bounds + offsets, valid_lens)
 
-    positions = torch.arange(seq_len, device=device).unsqueeze(0)
-    # 与原 mask 取交集，保证即使存在非连续 mask 也绝不将原 padding 位翻转为 True
-    prefix_mask = (positions < cutoffs.unsqueeze(1)) & mask_bool
+    # 按累计有效位计数截取前 cutoffs 个有效位置，兼容非连续 mask 且绝不将 padding 翻转为 True
+    valid_rank = torch.cumsum(mask_bool.long(), dim=1)
+    prefix_mask = mask_bool & (valid_rank <= cutoffs.unsqueeze(1))
 
     expand_shape = (batch_size, seq_len) + (1,) * (batch_x.ndim - 2)
-    masked_x = batch_x * prefix_mask.reshape(expand_shape).to(dtype=batch_x.dtype)
+    # 使用 torch.where 而非乘 0，防止被截断/padding 位置中的 NaN 或 Inf 污染输出
+    masked_x = torch.where(
+        prefix_mask.reshape(expand_shape),
+        batch_x,
+        torch.zeros_like(batch_x),
+    )
     return masked_x, prefix_mask

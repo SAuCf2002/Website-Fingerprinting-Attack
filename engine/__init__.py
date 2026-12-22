@@ -12,7 +12,6 @@ from engine.engine import Engine
 from engine.prefix_supervision import (
     compute_k50_prefix_loss,
     downsample_padding_mask,
-    sample_batch_prefixes,
 )
 
 __all__ = [
@@ -21,5 +20,4 @@ __all__ = [
     "TrainConfig",
     "compute_k50_prefix_loss",
     "downsample_padding_mask",
-    "sample_batch_prefixes",
 ]
