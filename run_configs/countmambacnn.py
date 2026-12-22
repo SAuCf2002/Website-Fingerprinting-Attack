@@ -13,6 +13,7 @@ from run_configs.launcher import CommandRunner, ModelLaunchSpec, ParamValue, run
 # 手动扫参时，可直接将任意值改为列表（例如 "learning_rate": ["0.0001", "0.0002"]）。
 COUNTMAMBACNN_BASE_ARGS: dict[str, ParamValue] = {
     "model": "CountMambaCNN",
+    "count_pre_ln": "True",
     "optimizer": "AdamW",
     "learning_rate": "0.0002",
     "lradj": "cosine",

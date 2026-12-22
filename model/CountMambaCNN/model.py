@@ -7,6 +7,7 @@ ADR-0003（严格保留 `wtcm_num_rows`、`count_pre_ln`、`count_attention_pool
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -16,12 +17,13 @@ import torch.nn.functional as F
 from engine.prefix_supervision import compute_masked_prefix_loss
 from model.CountMambaCNN.attention import (
     CrossChannelAttention,
+    PrefixAttentionState,
     PrefixOneCrossChannelAttention,
 )
 from model.CountMambaCNN.backbone import Mamba3
 from model.CountMambaCNN.cnn import CNNBranch, CNNDown, ChannelLayerNorm1d, cnn_step, conv_step
 from model.CountMambaCNN.head import FusionHead
-from model.CountMambaCNN.stem import CountStem, get_1d_sincos_pos_embed
+from model.CountMambaCNN.stem import CountStem, StemStreamState, get_1d_sincos_pos_embed
 
 MAX_SEQ_LEN = 8192
 STEM_DIM = 256
@@ -64,6 +66,125 @@ def _parse_attention_pools(pools: str | tuple[int, int] | list[int]) -> tuple[in
     if parsed not in ((16, 4), (1, 1)):
         raise ValueError(f"CountMambaCNN attention pools must be (16, 4) or (1, 1), got {pools!r}.")
     return (int(parsed[0]), int(parsed[1]))
+
+
+@dataclass
+class StageStreamState:
+    """单个 `ParallelBlock` 在 1/1 因果流式推理中的强类型缓存状态。
+
+    使用时机：
+        由 `ParallelBlock.step()` 在首次消费 token 时初始化并随每步就地更新。
+    """
+
+    mamba: list[Any]
+    cnn: list[list[torch.Tensor | None]] | None = None
+    attention: tuple[PrefixAttentionState, PrefixAttentionState] | None = None
+    down: list[torch.Tensor | None] = field(default_factory=lambda: [None, None])
+    index: int = 0
+
+
+@dataclass
+class StreamState:
+    """`CountMambaCNN` 严格因果 1/1 模式的顶层 Streaming State（强类型缓存与不变式收口）。
+
+    使用时机：
+        作为 `Model.step(..., state=..., return_state=...)` 的内部/外部不透明流状态句柄，
+        集中管理批次一致性校验、序列长度上限与“已结束样本不可恢复”的因果不变式。
+    """
+
+    batch: int
+    device: torch.device
+    dtype: torch.dtype
+    ended: torch.Tensor
+    valid_columns: torch.Tensor
+    feature_sum: torch.Tensor
+    feature_count: torch.Tensor
+    stem: StemStreamState | None = None
+    stages: list[StageStreamState | None] = field(default_factory=lambda: [None, None])
+    columns: int = 0
+
+    @classmethod
+    def initial(cls, x: torch.Tensor, *, feature_dim: int, num_stages: int) -> StreamState:
+        """按首块输入张量创建零初始化的 `StreamState`。
+
+        使用时机：
+            `Model.step()` 在新流启动时调用。
+
+        参数：
+            x (torch.Tensor): 首块输入张量 `(B, T, input_rows)`。
+            feature_dim (int): 融合分类头输入维度（固定 512）。
+            num_stages (int): `ParallelBlock` 阶段数（固定 2）。
+
+        返回：
+            StreamState: 已对齐批次大小、设备与 dtype 的初始流状态。
+        """
+        batch = x.shape[0]
+        return cls(
+            batch=batch,
+            device=x.device,
+            dtype=x.dtype,
+            ended=torch.zeros(batch, device=x.device, dtype=torch.bool),
+            valid_columns=torch.zeros(batch, device=x.device, dtype=torch.long),
+            feature_sum=x.new_zeros(batch, feature_dim),
+            feature_count=x.new_zeros(batch, 1),
+            stages=[None] * num_stages,
+        )
+
+    def validate_chunk(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None,
+        *,
+        max_input_length: int,
+    ) -> torch.Tensor:
+        """校验新增分块是否满足流式不变式，并返回规范化的布尔有效掩码 `(B, T)`。
+
+        使用时机：
+            每次调用 `Model.step()` 消费新分块前统一调用。
+
+        参数：
+            x (torch.Tensor): 新增输入分块 `(B, T, input_rows)`。
+            mask (torch.Tensor | None): 可选有效掩码 `(B, T)`。
+            max_input_length (int): 模型允许的最大总输入列数 `seq_len`。
+
+        返回：
+            torch.Tensor: 与输入同设备、形状为 `(B, T)` 的布尔有效掩码。
+        """
+        if (self.batch, self.device, self.dtype) != (x.shape[0], x.device, x.dtype):
+            raise ValueError("Stream batch/device/dtype changed; reset or use a separate state.")
+        if self.columns + x.shape[1] > max_input_length:
+            raise ValueError("Stream exceeds configured seq_len; reset for a new sequence.")
+
+        valid = (
+            torch.ones(x.shape[:2], device=x.device, dtype=torch.bool)
+            if mask is None
+            else mask.gt(0)
+        )
+        if valid.shape != x.shape[:2] or valid.device != x.device:
+            raise ValueError("step mask must match (B, T) on the input device.")
+        resumed = valid & (self.ended.unsqueeze(1) | (~valid).cumsum(1).gt(0))
+        if resumed.any():
+            raise ValueError("A padded/ended sample cannot resume without resetting its stream.")
+        return valid
+
+    def accumulate_feature(self, feature: torch.Tensor, position: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """仅对尚未结束的有效样本累加融合特征，并返回当前滑动均值特征与有效计数。
+
+        使用时机：
+            `Model.step()` 每当两阶段完成一次发射时调用。
+
+        参数：
+            feature (torch.Tensor): 当前发射步的融合特征 `(B, STAGE2_DIM)`。
+            position (int): 当前发射对应的 1-based 列位置。
+
+        返回：
+            tuple[torch.Tensor, torch.Tensor]: `(pooled (B, STAGE2_DIM), feature_count (B, 1))`。
+        """
+        active = self.valid_columns >= position
+        self.feature_sum += feature * active.unsqueeze(-1)
+        self.feature_count += active.unsqueeze(-1)
+        pooled = self.feature_sum / self.feature_count.clamp_min(1)
+        return pooled, self.feature_count
 
 
 class ParallelBlock(nn.Module):
@@ -156,27 +277,36 @@ class ParallelBlock(nn.Module):
         self,
         cnn: torch.Tensor,
         mamba: torch.Tensor,
-        state: dict[str, Any] | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, dict[str, Any]]:
-        """在 1/1 因果模式下执行单步并行推理并更新显式缓存状态。"""
+        state: StageStreamState | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, StageStreamState]:
+        """在 1/1 因果模式下执行单步并行推理并更新强类型 `StageStreamState`。
+
+        使用时机：
+            由 `CountMambaCNN.Model.step()` 按阶段依次调用。
+
+        参数：
+            cnn (torch.Tensor): 当前步 CNN 分支特征 `(B, C)`。
+            mamba (torch.Tensor): 当前步 Mamba3 分支特征 `(B, C)`。
+            state (StageStreamState | None): 本阶段流状态；首步传入 `None`。
+
+        返回：
+            tuple[torch.Tensor | None, torch.Tensor | None, StageStreamState]:
+                `(输出 CNN 特征或 None, 输出 Mamba 特征或 None, 更新后的 state)`。
+        """
         if state is None:
-            state = {
-                "cnn": None,
-                "mamba": [block.allocate_step_cache(cnn.shape[0]) for block in self.mamba_blocks],
-                "attention": None,
-                "down": [None, None],
-                "index": 0,
-            }
-        cnn, state["cnn"] = cnn_step(self.cnn_branch, cnn, state["cnn"])
+            state = StageStreamState(
+                mamba=[block.allocate_step_cache(cnn.shape[0]) for block in self.mamba_blocks],
+            )
+        cnn, state.cnn = cnn_step(self.cnn_branch, cnn, state.cnn)
         for idx, block in enumerate(self.mamba_blocks):
-            delta, state["mamba"][idx] = block.step(self.pre_norms[idx](mamba), state["mamba"][idx])
+            delta, state.mamba[idx] = block.step(self.pre_norms[idx](mamba), state.mamba[idx])
             mamba = mamba + delta
-        cnn, mamba, state["attention"] = self.crosschannelattention.step(cnn, mamba, state["attention"])
+        cnn, mamba, state.attention = self.crosschannelattention.step(cnn, mamba, state.attention)
         if self.do_downsample:
-            cnn, state["down"][0] = conv_step(self.cnn_down.conv, cnn, state["down"][0])
-            mamba, state["down"][1] = conv_step(self.mamba_down.conv, mamba, state["down"][1])
-            emit = state["index"] % 2 == 0
-            state["index"] += 1
+            cnn, state.down[0] = conv_step(self.cnn_down.conv, cnn, state.down[0])
+            mamba, state.down[1] = conv_step(self.mamba_down.conv, mamba, state.down[1])
+            emit = state.index % 2 == 0
+            state.index += 1
             if not emit:
                 return None, None, state
             return (
@@ -281,7 +411,7 @@ class Model(nn.Module):
             ),
         ])
         self.head = FusionHead(STAGE2_DIM, num_class, dropout, norm_layer=ChannelLayerNorm1d)
-        self._stream_state: dict[str, Any] | None = None
+        self._stream_state: StreamState | None = None
 
     def output_valid_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor:
         """将输入级有效掩码 `(B, L)` 映射为输出级特征步有效掩码 `(B, feature_count)`。
@@ -407,9 +537,9 @@ class Model(nn.Module):
         x: torch.Tensor,
         mask: torch.Tensor | None = None,
         *,
-        state: dict[str, Any] | None = None,
+        state: StreamState | None = None,
         return_state: bool = False,
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]] | tuple[list[torch.Tensor], list[torch.Tensor], list[int], dict[str, Any]]:
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]] | tuple[list[torch.Tensor], list[torch.Tensor], list[int], StreamState]:
         """在严格因果 1/1 模式下消费新增 `(B, T, input_rows)` 列并返回流式预测曲线。
 
         使用时机：
@@ -418,8 +548,8 @@ class Model(nn.Module):
         参数：
             x (torch.Tensor): 新增输入列 `(B, T, input_rows)`（须为 float32 且处于 eval 模式）。
             mask (torch.Tensor | None): 对应有效掩码 `(B, T)`；已结束样本不可恢复。
-            state (dict[str, Any] | None): 显式外部流状态（需同时设置 `return_state=True`）。
-            return_state (bool): 是否返回更新后的外部状态字典。
+            state (StreamState | None): 显式外部 Streaming State 句柄（需同时设置 `return_state=True`）。
+            return_state (bool): 是否返回更新后的外部状态句柄。
 
         返回：
             tuple: `(logits, confidences, positions)` 或 `(logits, confidences, positions, next_state)`。
@@ -441,71 +571,42 @@ class Model(nn.Module):
 
         current = state if return_state else self._stream_state
         if current is None:
-            current = {
-                "stem": None,
-                "stages": [None, None],
-                "columns": 0,
-                "batch": x.shape[0],
-                "device": x.device,
-                "dtype": x.dtype,
-                "ended": torch.zeros(x.shape[0], device=x.device, dtype=torch.bool),
-                "valid_columns": torch.zeros(x.shape[0], device=x.device, dtype=torch.long),
-                "sum": x.new_zeros(x.shape[0], STAGE2_DIM),
-                "count": x.new_zeros(x.shape[0], 1),
-            }
-
-        if (current["batch"], current["device"], current["dtype"]) != (x.shape[0], x.device, x.dtype):
-            raise ValueError("Stream batch/device/dtype changed; reset or use a separate state.")
-        if current["columns"] + x.shape[1] > self.max_input_length:
-            raise ValueError("Stream exceeds configured seq_len; reset for a new sequence.")
-
-        valid = (
-            torch.ones(x.shape[:2], device=x.device, dtype=torch.bool)
-            if mask is None
-            else mask.gt(0)
-        )
-        if valid.shape != x.shape[:2] or valid.device != x.device:
-            raise ValueError("step mask must match (B, T) on the input device.")
-        resumed = valid & (current["ended"].unsqueeze(1) | (~valid).cumsum(1).gt(0))
-        if resumed.any():
-            raise ValueError("A padded/ended sample cannot resume without resetting its stream.")
+            current = StreamState.initial(x, feature_dim=STAGE2_DIM, num_stages=len(self.stages))
+        valid = current.validate_chunk(x, mask, max_input_length=self.max_input_length)
 
         logits_list: list[torch.Tensor] = []
         confidences: list[torch.Tensor] = []
         positions: list[int] = []
         for idx in range(x.shape[1]):
             observed = valid[:, idx]
-            current["ended"] |= ~observed
-            current["valid_columns"] += observed.long()
-            current["columns"] += 1
-            token, current["stem"] = self.patch_embed.step(
+            current.ended |= ~observed
+            current.valid_columns += observed.long()
+            current.columns += 1
+            token, current.stem = self.patch_embed.step(
                 x[:, idx].masked_fill(~observed.unsqueeze(-1), 0),
-                current["stem"],
+                current.stem,
             )
             if token is None:
                 continue
-            position = current["columns"]
+            position = current.columns
             cnn = token
             mamba = token + self.pos_embed[:, position // 8 - 1]
             for stage_idx, stage in enumerate(self.stages):
-                cnn, mamba, current["stages"][stage_idx] = stage.step(
+                cnn, mamba, current.stages[stage_idx] = stage.step(
                     cnn,
                     mamba,
-                    current["stages"][stage_idx],
+                    current.stages[stage_idx],
                 )
                 if cnn is None:
                     break
             if cnn is None:
                 continue
             feature = self.head.fuse(torch.cat((cnn, mamba), dim=1).unsqueeze(-1)).squeeze(-1)
-            active = current["valid_columns"] >= position
-            current["sum"] += feature * active.unsqueeze(-1)
-            current["count"] += active.unsqueeze(-1)
-            pooled = current["sum"] / current["count"].clamp_min(1)
-            output = self.head.fc(pooled).masked_fill(current["count"].eq(0), 0)
+            pooled, feature_count = current.accumulate_feature(feature, position)
+            output = self.head.fc(pooled).masked_fill(feature_count.eq(0), 0)
             logits_list.append(output)
             conf = output.softmax(-1).max(-1).values
-            confidences.append(conf.masked_fill(current["count"].squeeze(1).eq(0), 0))
+            confidences.append(conf.masked_fill(feature_count.squeeze(1).eq(0), 0))
             positions.append(position)
 
         if not return_state:

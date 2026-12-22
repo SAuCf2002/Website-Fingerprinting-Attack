@@ -60,7 +60,11 @@ class Engine:
             model = (
                 model_factory(self.metadata)
                 if model_factory is not None
-                else build_model(config.model, self.metadata)
+                else build_model(
+                    config.model,
+                    self.metadata,
+                    model_kwargs=config.model_kwargs,
+                )
             )
             self.model: nn.Module = model.to(self.device)
             self._hooks = ModelHooks(

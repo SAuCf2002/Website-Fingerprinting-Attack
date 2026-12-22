@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -135,6 +137,19 @@ class CausalCNN(nn.Module):
         return x.transpose(1, 2)
 
 
+@dataclass
+class StemStreamState:
+    """`CountStem` 的流式因果卷积与两级池化窗口缓存状态。
+
+    使用时机：
+        由 `CountStem.step()` 内部创建与更新，避免使用无类型字符串键字典。
+    """
+
+    conv: list[torch.Tensor | None] = field(default_factory=lambda: [None, None, None, None])
+    pool1: list[torch.Tensor] = field(default_factory=list)
+    pool2: list[torch.Tensor] = field(default_factory=list)
+
+
 class CountStem(nn.Module):
     """CountMamba 风格 x8 因果下采样 Stem（兼容 18 行 ATOM18 与 17 行旧版权重）。
 
@@ -181,8 +196,8 @@ class CountStem(nn.Module):
     def step(
         self,
         x: torch.Tensor,
-        state: dict[str, list] | None,
-    ) -> tuple[torch.Tensor | None, dict[str, list]]:
+        state: StemStreamState | None,
+    ) -> tuple[torch.Tensor | None, StemStreamState]:
         """消费单列 `(B, rows)`，每满 8 列发射一个 `(B, 256)` Stem token。
 
         使用时机：
@@ -190,29 +205,29 @@ class CountStem(nn.Module):
 
         参数：
             x (torch.Tensor): 当前列特征 `(B, rows)`。
-            state (dict[str, list] | None): 包含 `conv`、`pool1`、`pool2` 的显式流状态字典。
+            state (StemStreamState | None): Stem 流式缓存状态；首列传入 `None`。
 
         返回：
-            tuple[torch.Tensor | None, dict[str, list]]: `(可选 token (B, 256), 更新后的 state)`。
+            tuple[torch.Tensor | None, StemStreamState]: `(可选 token (B, 256), 更新后的 state)`。
         """
         if state is None:
-            state = {"conv": [None] * 4, "pool1": [], "pool2": []}
+            state = StemStreamState()
         x = self.proj(x[:, None, :, None]).squeeze(-1).squeeze(-1)
         local = self.local_model
         for idx in range(2):
-            x, state["conv"][idx] = conv_step(getattr(local, f"conv{idx + 1}"), x, state["conv"][idx])
+            x, state.conv[idx] = conv_step(getattr(local, f"conv{idx + 1}"), x, state.conv[idx])
             x = F.relu(getattr(local, f"bn{idx + 1}")(x.unsqueeze(-1))).squeeze(-1)
-        state["pool1"].append(x)
-        if len(state["pool1"]) < 4:
+        state.pool1.append(x)
+        if len(state.pool1) < 4:
             return None, state
-        x = torch.stack(state["pool1"], -1).amax(-1)
-        state["pool1"] = []
+        x = torch.stack(state.pool1, -1).amax(-1)
+        state.pool1 = []
         for idx in range(2, 4):
-            x, state["conv"][idx] = conv_step(getattr(local, f"conv{idx + 1}"), x, state["conv"][idx])
+            x, state.conv[idx] = conv_step(getattr(local, f"conv{idx + 1}"), x, state.conv[idx])
             x = F.relu(getattr(local, f"bn{idx + 1}")(x.unsqueeze(-1))).squeeze(-1)
-        state["pool2"].append(x)
-        if len(state["pool2"]) < 2:
+        state.pool2.append(x)
+        if len(state.pool2) < 2:
             return None, state
-        x = torch.stack(state["pool2"], -1).amax(-1)
-        state["pool2"] = []
+        x = torch.stack(state.pool2, -1).amax(-1)
+        state.pool2 = []
         return x, state

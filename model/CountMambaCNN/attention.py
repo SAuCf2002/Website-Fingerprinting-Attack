@@ -1,6 +1,7 @@
 """CountMambaCNN 跨通道注意力（16/4 全局模式与 1/1 因果前缀模式）。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import torch
@@ -150,6 +151,20 @@ class CrossChannelAttention(nn.Module):
         )
 
 
+@dataclass
+class PrefixAttentionState:
+    """1/1 因果前缀通道注意力的 O(1) 增量累加状态。
+
+    使用时机：
+        由 `PrefixOneChannelAttention.step()` 创建与更新，用于保存当前前缀的通道累加和、
+        通道最大值与已消费步数，替代无类型字典键访问。
+    """
+
+    sum: torch.Tensor
+    maximum: torch.Tensor
+    count: int
+
+
 class PrefixOneChannelAttention(ChannelAttention):
     """严格因果 `k=1` 前缀通道注意力（支持整段与 O(1) 状态增量 `step()`）。
 
@@ -185,20 +200,35 @@ class PrefixOneChannelAttention(ChannelAttention):
     def step(
         self,
         x: torch.Tensor,
-        state: dict[str, torch.Tensor | int] | None,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor | int]]:
-        """以 O(1) 累加状态更新当前步通道权重描述符。"""
+        state: PrefixAttentionState | None,
+    ) -> tuple[torch.Tensor, PrefixAttentionState]:
+        """以 O(1) 累加状态更新当前步通道权重描述符。
+
+        使用时机：
+            1/1 因果流式推理时由 `PrefixOneCrossChannelAttention.step()` 调用。
+
+        参数：
+            x (torch.Tensor): 当前步特征 `(B, C)`。
+            state (PrefixAttentionState | None): 上一步累加状态；首步传入 `None`。
+
+        返回：
+            tuple[torch.Tensor, PrefixAttentionState]: `(当前步通道描述符 (B, C), 更新后的 state)`。
+        """
         values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
         if state is None:
-            state = {"sum": values.clone(), "max": values.clone(), "count": 1}
+            next_state = PrefixAttentionState(
+                sum=values.clone(),
+                maximum=values.clone(),
+                count=1,
+            )
         else:
-            state = {
-                "sum": state["sum"] + values,
-                "max": torch.maximum(state["max"], values),
-                "count": int(state["count"]) + 1,
-            }
-        desc = self.describe(state["sum"] / state["count"], state["max"]).to(x.dtype)
-        return desc, state
+            next_state = PrefixAttentionState(
+                sum=state.sum + values,
+                maximum=torch.maximum(state.maximum, values),
+                count=state.count + 1,
+            )
+        desc = self.describe(next_state.sum / next_state.count, next_state.maximum).to(x.dtype)
+        return desc, next_state
 
 
 class PrefixOneCrossChannelAttention(nn.Module):
@@ -282,16 +312,29 @@ class PrefixOneCrossChannelAttention(nn.Module):
         self,
         cnn: torch.Tensor,
         mamba: torch.Tensor,
-        state: tuple | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple]:
-        """执行单步因果交叉通道注意力并更新双向累加状态。"""
+        state: tuple[PrefixAttentionState, PrefixAttentionState] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[PrefixAttentionState, PrefixAttentionState]]:
+        """执行单步因果交叉通道注意力并更新双向强类型累加状态。
+
+        使用时机：
+            1/1 因果流式模式下由 `ParallelBlock.step()` 调用。
+
+        参数：
+            cnn (torch.Tensor): 当前步 CNN 分支特征 `(B, C)`。
+            mamba (torch.Tensor): 当前步 Mamba3 分支特征 `(B, C)`。
+            state (tuple[PrefixAttentionState, PrefixAttentionState] | None): 双向前缀状态二元组。
+
+        返回：
+            tuple[torch.Tensor, torch.Tensor, tuple[PrefixAttentionState, PrefixAttentionState]]:
+                `(y_cnn, y_mamba, (next_cnn_state, next_mamba_state))`。
+        """
         cnn_state, mamba_state = (None, None) if state is None else state
-        d_cnn, cnn_state = self.crosschannelattention_cnn.step(cnn, cnn_state)
-        d_mamba, mamba_state = self.crosschannelattention_mamba.step(mamba, mamba_state)
+        d_cnn, next_cnn_state = self.crosschannelattention_cnn.step(cnn, cnn_state)
+        d_mamba, next_mamba_state = self.crosschannelattention_mamba.step(mamba, mamba_state)
         y_cnn, y_mamba = self._mix(
             cnn.unsqueeze(-1),
             mamba.unsqueeze(-1),
             d_cnn.unsqueeze(-1),
             d_mamba.unsqueeze(-1),
         )
-        return y_cnn.squeeze(-1), y_mamba.squeeze(-1), (cnn_state, mamba_state)
+        return y_cnn.squeeze(-1), y_mamba.squeeze(-1), (next_cnn_state, next_mamba_state)

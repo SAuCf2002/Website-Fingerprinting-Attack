@@ -12,6 +12,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from model import REGISTERED_MODELS, get_model_class
+from model.CountMambaCNN.attention import PrefixAttentionState
+from model.CountMambaCNN.model import StreamState
 from util.checkpoint import load_checkpoint_state_dict
 
 
@@ -163,7 +165,8 @@ def test_countmambacnn_causal_attention_prefix_and_step() -> None:
             avg = F.relu(x[..., : t + 1].mean(-1))
             maximum = F.relu(x[..., : t + 1].max(-1).values)
             torch.testing.assert_close(channel(x)[..., t], channel.describe(avg, maximum))
-    assert state[0]["sum"].shape == (1, 256)
+    assert isinstance(state[0], PrefixAttentionState)
+    assert state[0].sum.shape == (1, 256)
 
 
 def test_countmambacnn_causal_suffix_isolation_train_and_eval() -> None:
@@ -229,6 +232,8 @@ def test_countmambacnn_causal_variable_lengths_external_states_and_guards() -> N
 
     with torch.no_grad():
         logits, _, positions, state = model.step(x, mask, return_state=True)
+        assert isinstance(state, StreamState)
+        assert state.columns == 49
         assert positions == [8, 24, 40]
         torch.testing.assert_close(logits[-1], model(x, mask), atol=1e-5, rtol=3e-5)
         for out in logits[1:]:

@@ -233,3 +233,7 @@ def test_countmamba_family_launchers_emit_valid_run_cli_args(
     assert parsed.model == expected_model
     assert parsed.dataset_id == "SYN_DS"
     assert parsed.prefix_sampling is expected_prefix
+    if expected_model == "CountMambaCNN":
+        assert parsed.count_pre_ln is True
+    else:
+        assert parsed.count_pre_ln is False
