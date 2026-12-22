@@ -37,6 +37,7 @@ class TrainStats:
     last_vali_loss: float
     total_train_time: float
     completed_epochs: int
+    best_val_score: float | None = None
 
 
 def run_train_loop(
@@ -219,4 +220,5 @@ def run_train_loop(
         last_vali_loss=last_vali_loss,
         total_train_time=time.time() - train_start,
         completed_epochs=epochs_run,
+        best_val_score=early_stopping.best_score,
     )

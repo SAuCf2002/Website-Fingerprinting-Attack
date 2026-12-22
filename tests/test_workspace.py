@@ -197,3 +197,50 @@ def test_record_result_and_read_best_metric_roundtrip(tmp_path: Path) -> None:
     # 缺失报告返回 None
     ws_empty = RunWorkspace.for_setting(paths, "missing_run")
     assert ws_empty.read_best_metric(num_tabs=1) is None
+    assert ws_empty.read_state() is None
+
+
+def test_run_state_json_separates_val_and_test_baselines_and_preserves_on_eval(tmp_path: Path) -> None:
+    """验证 run_state.json 分离验证/测试续训基线，且纯评估不覆盖历史 best_val_score。"""
+    paths = _make_paths(tmp_path)
+    ws = RunWorkspace.for_setting(paths, "DF_DF95_val_vs_test_wd0.0_it1_0")
+
+    train_summary = RunSummary(
+        setting=ws.setting,
+        metrics=EvalMetrics(
+            num_tabs=1,
+            values={"total_loss": 0.25, "accuracy": 0.86, "recall": 0.85, "precision": 0.86, "f1": 0.85, "tpr": 0.85, "fpr": 0.01},
+        ),
+        num_params=1024,
+        train_loss=0.18,
+        vali_loss=0.20,
+        best_val_score=0.9125,
+        total_train_time=12.5,
+        train_epochs=3,
+    )
+    ws.record_result(train_summary)
+
+    state = ws.read_state()
+    assert state is not None
+    assert state["schema_version"] == 1
+    assert state["primary_metric"] == "F1"
+    assert state["best_val_score"] == pytest.approx(0.9125)
+    assert state["test_primary_score"] == pytest.approx(0.85)
+    # 续训读取的应是验证集基线 0.9125，而非测试集 F1 0.85
+    assert ws.read_best_metric(num_tabs=1) == pytest.approx(0.9125)
+
+    # 随后执行纯评估（best_val_score=None），应保留原有验证基线不被覆盖
+    eval_summary = RunSummary(
+        setting=ws.setting,
+        metrics=EvalMetrics(
+            num_tabs=1,
+            values={"total_loss": 0.30, "accuracy": 0.81, "recall": 0.80, "precision": 0.81, "f1": 0.80, "tpr": 0.80, "fpr": 0.02},
+        ),
+        num_params=1024,
+    )
+    ws.record_result(eval_summary)
+    after_eval = ws.read_state()
+    assert after_eval is not None
+    assert after_eval["test_primary_score"] == pytest.approx(0.80)
+    assert after_eval["best_val_score"] == pytest.approx(0.9125)
+    assert ws.read_best_metric(num_tabs=1) == pytest.approx(0.9125)

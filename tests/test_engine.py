@@ -293,7 +293,11 @@ def test_multitab_end_to_end_training_and_eval(tmp_path: Path) -> None:
     assert isinstance(metrics, EvalMetrics)
     assert metrics.is_multitab
     assert metrics.primary_metric_name == "AP@2"
-    assert workspace.read_best_metric(num_tabs=2) == pytest.approx(metrics.primary_score, abs=1e-4)
+    state = workspace.read_state()
+    assert state is not None
+    assert state["test_primary_score"] == pytest.approx(metrics.primary_score, abs=1e-4)
+    assert state["best_val_score"] is not None
+    assert workspace.read_best_metric(num_tabs=2) == pytest.approx(state["best_val_score"], abs=1e-6)
 
     saved = np.load(dump_path)
     assert saved["probs"].shape == (6, 4)
