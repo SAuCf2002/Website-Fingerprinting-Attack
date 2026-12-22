@@ -4,7 +4,7 @@
 - 保持 `engine.hooks.ClassificationLoss` 为纯 2D 模型无关默认损失，不重新引入 3D 维度嗅探；
 - `downsample_padding_mask` 将输入级 `(B, L_in)` 有效掩码安全映射至输出级 `(B, L_out)`，
   确保纯 padding 窗口永不被标记为有效；
-- `compute_k50_prefix_loss` 仅索引 `valid_mask == True` 的位置，按样本无放回采样至多
+- `compute_masked_prefix_loss` 仅索引 `valid_mask == True` 的位置，按样本无放回采样至多
   `num_samples` 个有效位置并计算每样本均值损失，保证 padding 位置零泄露且零梯度回传；
 - `sample_batch_prefixes` 在训练期按样本随机截断至有效前缀，同时更新 `padding_mask`
   与置零被截断特征，不修改 DataLoader 只读源张量。
@@ -20,7 +20,7 @@ def downsample_padding_mask(padding_mask: torch.Tensor, target_len: int) -> torc
 
     使用时机：
         当 3D 输出序列模型（如 `CountMamba`）仅持有输入级 `padding_mask` 而未自带
-        `feature_mask` 时，在调用 `compute_k50_prefix_loss` 前先调用本函数对齐长度。
+        `feature_mask` 时，在调用 `compute_masked_prefix_loss` 前先调用本函数对齐长度。
 
     参数：
         padding_mask (torch.Tensor): 布尔或可转布尔的 2D 有效掩码，形状 `(B, L_in)`，
@@ -58,7 +58,7 @@ def downsample_padding_mask(padding_mask: torch.Tensor, target_len: int) -> torc
     return (prefix_counts[:, ends] - prefix_counts[:, starts]) > 0
 
 
-def compute_k50_prefix_loss(
+def compute_masked_prefix_loss(
     outputs: torch.Tensor,
     labels: torch.Tensor,
     valid_mask: torch.Tensor,

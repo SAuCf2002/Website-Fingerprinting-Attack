@@ -14,7 +14,7 @@ from engine import (
     Engine,
     EngineConfig,
     TrainConfig,
-    compute_k50_prefix_loss,
+    compute_masked_prefix_loss,
     downsample_padding_mask,
 )
 from engine.prefix_supervision import sample_batch_prefixes
@@ -139,7 +139,7 @@ def test_k50_prefix_loss_zero_padding_leakage_and_nan_isolation() -> None:
     # valid_mask[2] 全 False
 
     labels = torch.tensor([1, 3, 0], dtype=torch.long)
-    loss = compute_k50_prefix_loss(outputs, labels, valid_mask, num_samples=50)
+    loss = compute_masked_prefix_loss(outputs, labels, valid_mask, num_samples=50)
     assert torch.isfinite(loss)
     loss.backward()
 
@@ -161,7 +161,7 @@ def test_k50_prefix_loss_samples_at_most_k_without_replacement() -> None:
     valid_mask[1, :12] = True  # 不足 K=50，应全量安全截断为 12 个位置
 
     labels = torch.tensor([[0], [4]], dtype=torch.long)
-    loss = compute_k50_prefix_loss(
+    loss = compute_masked_prefix_loss(
         outputs,
         labels,
         valid_mask,
@@ -186,7 +186,7 @@ def test_k50_prefix_loss_multitab_and_all_empty_guard() -> None:
     valid_mask[1, :5] = True
     labels = torch.tensor([[1, 0, 1, 0], [0, 1, 0, 1]], dtype=torch.float32)
 
-    loss = compute_k50_prefix_loss(
+    loss = compute_masked_prefix_loss(
         outputs,
         labels,
         valid_mask,
@@ -201,7 +201,7 @@ def test_k50_prefix_loss_multitab_and_all_empty_guard() -> None:
 
     empty_mask = torch.zeros((2, 10), dtype=torch.bool)
     with pytest.raises(ValueError, match="no True positions"):
-        compute_k50_prefix_loss(outputs.detach(), labels, empty_mask, num_samples=2, num_tabs=2)
+        compute_masked_prefix_loss(outputs.detach(), labels, empty_mask, num_samples=2, num_tabs=2)
 
 
 def test_sample_batch_prefixes_contract_and_immutability() -> None:
@@ -288,7 +288,7 @@ def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_
         ) -> torch.Tensor:
             del padding_mask
             assert self._last_feature_mask is not None
-            return compute_k50_prefix_loss(
+            return compute_masked_prefix_loss(
                 outputs,
                 labels,
                 self._last_feature_mask,
@@ -333,7 +333,7 @@ def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_
             assert padding_mask is not None
             self.hook_saw_padding_mask = True
             down_mask = downsample_padding_mask(padding_mask, outputs.shape[1])
-            return compute_k50_prefix_loss(outputs, labels, down_mask, num_samples=50)
+            return compute_masked_prefix_loss(outputs, labels, down_mask, num_samples=50)
 
     with Engine(cfg_3d, model_factory=DummyPaddingMask3DModel) as engine:
         before = engine.model.proj.weight.detach().clone()
@@ -413,10 +413,10 @@ def test_cli_prefix_sampling_defaults_and_config_guard() -> None:
     valid_mask = torch.ones((2, 4), dtype=torch.bool)
     labels = torch.zeros(2, dtype=torch.long)
     with pytest.raises(ValueError, match="3D"):
-        compute_k50_prefix_loss(valid_3d[:, 0, :], labels, valid_mask)
+        compute_masked_prefix_loss(valid_3d[:, 0, :], labels, valid_mask)
     with pytest.raises(ValueError, match="match"):
-        compute_k50_prefix_loss(valid_3d, labels, valid_mask[:, :2])
+        compute_masked_prefix_loss(valid_3d, labels, valid_mask[:, :2])
     with pytest.raises(ValueError, match="num_samples"):
-        compute_k50_prefix_loss(valid_3d, labels, valid_mask, num_samples=0)
+        compute_masked_prefix_loss(valid_3d, labels, valid_mask, num_samples=0)
     with pytest.raises(ValueError, match="label_smoothing"):
-        compute_k50_prefix_loss(valid_3d, labels, valid_mask, label_smoothing=1.0)
+        compute_masked_prefix_loss(valid_3d, labels, valid_mask, label_smoothing=1.0)

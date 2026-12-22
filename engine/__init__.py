@@ -10,7 +10,7 @@ from __future__ import annotations
 from engine.config import EngineConfig, TrainConfig
 from engine.engine import Engine
 from engine.prefix_supervision import (
-    compute_k50_prefix_loss,
+    compute_masked_prefix_loss,
     downsample_padding_mask,
 )
 
@@ -18,6 +18,6 @@ __all__ = [
     "Engine",
     "EngineConfig",
     "TrainConfig",
-    "compute_k50_prefix_loss",
+    "compute_masked_prefix_loss",
     "downsample_padding_mask",
 ]
