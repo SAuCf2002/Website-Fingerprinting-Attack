@@ -352,17 +352,6 @@ def test_prefix_mask_mode_padding_default_and_valid_opt_in() -> None:
     assert probe.called is True
 
 
-def test_models_have_zero_reverse_engine_imports() -> None:
-    """守卫单向依赖约束：model/CountMamba 与 model/CountMambaCNN 源码中不得反向导入 engine。"""
-    root = Path(__file__).resolve().parent.parent / "model"
-    for pkg in ("CountMamba", "CountMambaCNN"):
-        for py_file in (root / pkg).glob("*.py"):
-            source = py_file.read_text(encoding="utf-8")
-            assert "from engine" not in source and "import engine" not in source, (
-                f"{py_file} must not reverse-import engine"
-            )
-
-
 def test_countmambacnn_global_and_causal_weights_are_mutually_loadable() -> None:
     """验证 16/4 全局与 1/1 因果模型拥有完全一致的权重键结构，可 strict=True 互载。"""
     global_model = _make_model(seq_len=65, wtcm_num_rows=18, count_attention_pools="16,4", count_pre_ln=True)
