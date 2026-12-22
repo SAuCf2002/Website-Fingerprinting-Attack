@@ -253,10 +253,16 @@ def test_use_pretrained_resumes_from_workspace_checkpoint(tmp_path: Path) -> Non
         engine.run(workspace)
     assert workspace.checkpoint_path.is_file()
     assert workspace.report_path.is_file()
+    assert workspace.state_path.is_file()
 
-    # 将历史最佳分写为 1.0，续训时若当前分数未超越则不覆盖原权重
+    # 将 run_state.json 中的历史最佳验证分写为 1.0，续训时若当前分数未超越则不覆盖原权重
+    import json
+
     saved_before = load_checkpoint_state_dict(workspace.checkpoint_path, map_location="cpu")
-    workspace.report_path.write_text("F1: 1.000000\n", encoding="utf-8")
+    state = workspace.read_state()
+    assert state is not None
+    state["best_val_score"] = 1.0
+    workspace.state_path.write_text(json.dumps(state), encoding="utf-8")
 
     with Engine(config, model_factory=_TinyLinearModel) as engine:
         engine.run(workspace, use_pretrained=True)

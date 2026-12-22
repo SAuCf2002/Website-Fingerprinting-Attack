@@ -115,10 +115,23 @@ class StreamState:
         return valid
 
     def accumulate_feature(self, feature: torch.Tensor, position: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """仅对尚未结束的有效样本累加 patch 特征，并返回滑动均值特征与有效计数。"""
-        active = self.valid_columns >= position
-        self.feature_sum += feature * active.unsqueeze(-1)
-        self.feature_count += active.unsqueeze(-1)
+        """仅对尚未结束的有效样本累加 patch 特征，并返回当前滑动均值特征与有效计数。
+
+        使用时机：
+            `Model.step()` 每完成一次 6 列因果卷积与 Mamba2 步进后调用，就地更新
+            `self.feature_sum` 与 `self.feature_count`（通过 `torch.where` 阻断已结束样本的异常值传播）。
+
+        参数：
+            feature (torch.Tensor): 当前发射步经 `fc_norm` 归一化后的 patch 特征，形状 `(B, EMBED_DIM)`。
+            position (int): 当前发射对应的 1-based 输入列位置。
+
+        返回：
+            tuple[torch.Tensor, torch.Tensor]: `(pooled (B, EMBED_DIM), feature_count (B, 1))`。
+        """
+        active = (self.valid_columns >= position).unsqueeze(-1)
+        # 使用 torch.where 而非乘法，避免已结束样本产生 NaN 时出现 NaN * False == NaN 污染历史特征
+        self.feature_sum += torch.where(active, feature, torch.zeros_like(feature))
+        self.feature_count += active.to(self.feature_count.dtype)
         pooled = self.feature_sum / self.feature_count.clamp_min(1)
         return pooled, self.feature_count
 
@@ -392,11 +405,13 @@ class Model(nn.Module):
         参数：
             x (torch.Tensor): 新增输入分块，形状 `(B, T, num_channels)`（需处于 eval 模式）。
             mask (torch.Tensor | None): 可选有效掩码 `(B, T)`；已结束样本不可恢复。
-            state (StreamState | None): 显式外部 Streaming State 句柄（需同时设置 `return_state=True`）。
+            state (StreamState | None): 显式外部 Streaming State 句柄（需同时设置 `return_state=True`，
+                调用期间会被就地更新）。
             return_state (bool): 是否返回更新后的外部状态句柄。
 
         返回：
             tuple: `(logits, confidences, positions)` 或 `(logits, confidences, positions, next_state)`。
+                全批次均已结束的尾段填充列不再触发发射；有效长度为 6 的倍数时与 `forward()` 严格等价。
         """
         if self.num_tabs != 1:
             raise RuntimeError("CountMamba.step() only supports single-label models.")
@@ -426,7 +441,9 @@ class Model(nn.Module):
             if not observed.any():
                 continue
 
-            col = self.patch_embed(x[:, idx].unsqueeze(1).unsqueeze(-1)).squeeze(-1).squeeze(-1)
+            # 对已结束样本的填充列清零，防止混合长度批次中尾部的 NaN/Inf 经 patch_embed 传播
+            masked_col = x[:, idx].masked_fill(~observed.unsqueeze(-1), 0)
+            col = self.patch_embed(masked_col.unsqueeze(1).unsqueeze(-1)).squeeze(-1).squeeze(-1)
             patch, current.cnn = self.local_model.step(col, current.cnn)
             if patch is None:
                 continue

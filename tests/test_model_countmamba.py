@@ -191,6 +191,11 @@ def test_countmamba_single_label_streaming_step_outputs() -> None:
     assert all(item.shape == (2, 5) for item in step_logits)
     assert all(item.shape == (2,) for item in step_confs)
 
+    # 有效长度为 6 的倍数时，stream_forward 末步 logits 应与 forward(x, mask) 数值等价
+    with torch.no_grad():
+        full_logits = model(x, mask)
+    assert torch.allclose(step_logits[-1], full_logits, atol=1e-5)
+
     # mask 可省略（与 CountMambaCNN.stream_forward 接口一致）
     no_mask_logits, _, no_mask_positions = model.stream_forward(x)
     assert no_mask_positions == step_positions
@@ -216,9 +221,27 @@ def test_countmamba_single_label_streaming_step_outputs() -> None:
     for expected, actual in zip(step_logits, chunk1_logits + chunk2_logits):
         assert torch.equal(expected, actual)
 
+    # 混合长度批次下已结束样本尾部含 NaN 时不得污染历史累积特征，且冻结输出与单独流式一致
+    mixed_x = x.clone()
+    mixed_mask = torch.zeros(2, 24, dtype=torch.bool)
+    mixed_mask[0, :12] = True
+    mixed_mask[1, :18] = True
+    mixed_x[0, 12:] = float("nan")
+    mixed_x[1, 18:] = float("nan")
+    mixed_logits, mixed_confs, mixed_pos = model.stream_forward(mixed_x, mixed_mask)
+    assert mixed_pos == [6, 12, 18]
+    assert all(torch.isfinite(item).all() for item in mixed_logits)
+    assert all(torch.isfinite(item).all() for item in mixed_confs)
+    # 样本 0 在第 12 列结束，第 18 列的冻结输出应与第 12 列严格一致
+    assert torch.equal(mixed_logits[2][0], mixed_logits[1][0])
+
     # 非法调用契约校验
     with pytest.raises(ValueError, match="return_state=True"):
         model.step(x[:, :6], state=state)
+    with pytest.raises(ValueError, match="batch/device/dtype"):
+        model.step(torch.randn(1, 6, 8), state=state, return_state=True)
+    with pytest.raises(ValueError, match="batch/device/dtype"):
+        model.step(torch.randn(2, 6, 8, dtype=torch.float64), state=state, return_state=True)
     with pytest.raises(ValueError, match="seq_len"):
         model.step(torch.randn(2, 40, 8), state=state, return_state=True)
     ended_mask = torch.tensor([[True, False, True, False, False, False], [True, True, True, True, True, True]])

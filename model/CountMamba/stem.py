@@ -233,7 +233,7 @@ class CausalCNN(nn.Module):
 
         返回：
             tuple[torch.Tensor | None, CausalCNNState]: `(patch_or_none, next_state)`；
-                凑齐 6 列池化窗口时产出 `(B, embed_dim)`，否则为 `None`。
+                凑齐 6 列池化窗口时产出 `(B, embed_dim)`，否则为 `None`。注意 `state` 会被就地更新。
         """
         current = (
             self._init_step_state(x_t.shape[0], x_t.device, x_t.dtype)
