@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import math
 
 import numpy as np
@@ -105,6 +106,20 @@ class PatchEmbed(nn.Module):
         return self.proj(x)
 
 
+@dataclass
+class CausalCNNState:
+    """`CausalCNN` 逐列因果流式推理状态（4 层左填充滑窗与两级池化缓冲）。
+
+    使用时机：
+        作为 `CountMamba.StreamState.cnn` 子状态，由 `CausalCNN.step()` 显式接收并返回，
+        消除模块实例上的隐式可变缓存。
+    """
+
+    conv_caches: list[torch.Tensor]
+    pool1_buf: list[torch.Tensor] = field(default_factory=list)
+    pool2_buf: list[torch.Tensor] = field(default_factory=list)
+
+
 class CausalCNN(nn.Module):
     """单标签 CountMamba 因果 CNN 编码器（4 层因果卷积 + 2 次 MaxPool，约 6× 压缩）。
 
@@ -147,10 +162,6 @@ class CausalCNN(nn.Module):
         self.pool2 = nn.MaxPool1d(kernel_size=2)
         self.drop2 = nn.Dropout(0.1)
 
-        self._conv_caches: list[torch.Tensor] | None = None
-        self._pool1_buf: list[torch.Tensor] = []
-        self._pool2_buf: list[torch.Tensor] = []
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """执行整段因果卷积与下采样：`(B, embed_dim, L) -> (B, L // 6, embed_dim)`。
 
@@ -173,107 +184,81 @@ class CausalCNN(nn.Module):
         x = self.drop2(self.pool2(x))
         return x.transpose(1, 2)
 
-    def reset_step_cache(self) -> None:
-        """清空逐列增量推理缓存。
-
-        使用时机：
-            开始一条新流量序列的流式推理前调用。
-
-        参数：
-            无
-
-        返回：
-            None
-        """
-        self._conv_caches = None
-        self._pool1_buf = []
-        self._pool2_buf = []
-
-    def _init_step_cache(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> None:
-        """按批次与设备初始化 4 层因果卷积的左侧定长零缓存。
-
-        使用时机：
-            内部辅助方法，由 `step()` 在首列到达时调用。
-
-        参数：
-            batch_size (int): 当前批次大小。
-            device (torch.device): 缓存张量设备。
-            dtype (torch.dtype): 缓存张量数据类型。
-
-        返回：
-            None
-        """
+    def _init_step_state(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> CausalCNNState:
+        """按批次与设备初始化 4 层因果卷积的左侧定长零缓存状态。"""
         k1 = self.ks - 1
         in_ch = self.conv1.in_channels
-        self._conv_caches = [
-            torch.zeros(batch_size, in_ch, k1, device=device, dtype=dtype)
-            for _ in range(4)
-        ]
+        return CausalCNNState(
+            conv_caches=[
+                torch.zeros(batch_size, in_ch, k1, device=device, dtype=dtype)
+                for _ in range(4)
+            ],
+        )
 
+    @staticmethod
     def _causal_conv_step(
-        self,
         x_t: torch.Tensor,
+        conv_caches: list[torch.Tensor],
         idx: int,
         conv: nn.Conv1d,
         bn: nn.BatchNorm1d,
         relu: nn.ReLU,
     ) -> torch.Tensor:
-        """对单层因果 Conv1d + BN + ReLU 执行单步滑窗卷积并原地更新对应缓存槽位。
-
-        使用时机：
-            内部辅助方法，由 `step()` 逐层调用。
-
-        参数：
-            x_t (torch.Tensor): 当前步输入，形状 `(B, C)`。
-            idx (int): 该层在 `self._conv_caches` 中的索引（0~3）。
-            conv (nn.Conv1d): 目标 1D 卷积层。
-            bn (nn.BatchNorm1d): 对应批归一化层。
-            relu (nn.ReLU): 对应激活层。
-
-        返回：
-            torch.Tensor: 当前步激活输出，形状 `(B, C_out)`。
-        """
-        assert self._conv_caches is not None
-        window = torch.cat([self._conv_caches[idx], x_t.unsqueeze(-1)], dim=-1)
-        self._conv_caches[idx] = window[:, :, 1:]
+        """对单层因果 Conv1d + BN + ReLU 执行单步滑窗卷积并更新对应缓存槽位。"""
+        window = torch.cat([conv_caches[idx], x_t.unsqueeze(-1)], dim=-1)
+        conv_caches[idx] = window[:, :, 1:]
         # 用左侧缓存 + valid 卷积替代整段 padding+裁剪，数值上与 forward 严格等价
         out = F.conv1d(window, conv.weight, conv.bias).squeeze(-1)
         out = bn(out.unsqueeze(-1)).squeeze(-1)
         return relu(out)
 
-    def step(self, x_t: torch.Tensor) -> torch.Tensor | None:
-        """接收单个原始列 `(B, embed_dim)`，每凑齐 6 列输出 1 个 patch `(B, embed_dim)`。
+    def step(
+        self,
+        x_t: torch.Tensor,
+        state: CausalCNNState | None = None,
+    ) -> tuple[torch.Tensor | None, CausalCNNState]:
+        """接收单个原始列 `(B, embed_dim)` 与可选状态，每凑齐 6 列输出 1 个 patch `(B, embed_dim)`。
 
         使用时机：
-            由 `CountMamba.Model._step_column` 逐列流式推理时调用。
+            由 `CountMamba.Model.step()` 逐列流式推进时调用。
 
         参数：
             x_t (torch.Tensor): 当前时刻列嵌入张量，形状 `(B, embed_dim)`。
+            state (CausalCNNState | None): 上一步返回的流式状态；首步传入 `None` 自动零初始化。
 
         返回：
-            torch.Tensor | None: 若完成 6 列池化窗口则返回 `(B, embed_dim)`，否则返回 `None`。
+            tuple[torch.Tensor | None, CausalCNNState]: `(patch_or_none, next_state)`；
+                凑齐 6 列池化窗口时产出 `(B, embed_dim)`，否则为 `None`。
         """
-        if self._conv_caches is None:
-            self._init_step_cache(x_t.shape[0], x_t.device, x_t.dtype)
+        current = (
+            self._init_step_state(x_t.shape[0], x_t.device, x_t.dtype)
+            if state is None
+            else state
+        )
 
-        x = self._causal_conv_step(x_t, 0, self.conv1, self.bn1, self.relu1)
-        x = self._causal_conv_step(x, 1, self.conv2, self.bn2, self.relu2)
+        x = self._causal_conv_step(x_t, current.conv_caches, 0, self.conv1, self.bn1, self.relu1)
+        x = self._causal_conv_step(x, current.conv_caches, 1, self.conv2, self.bn2, self.relu2)
 
-        self._pool1_buf.append(x)
-        if len(self._pool1_buf) < 3:
-            return None
-        x = torch.stack(self._pool1_buf, dim=0).amax(dim=0)
-        self._pool1_buf = []
+        current.pool1_buf.append(x)
+        if len(current.pool1_buf) < 3:
+            return None, current
+        x = torch.stack(current.pool1_buf, dim=0).amax(dim=0)
+        current.pool1_buf = []
 
-        x = self._causal_conv_step(x, 2, self.conv3, self.bn3, self.relu3)
-        x = self._causal_conv_step(x, 3, self.conv4, self.bn4, self.relu4)
+        x = self._causal_conv_step(x, current.conv_caches, 2, self.conv3, self.bn3, self.relu3)
+        x = self._causal_conv_step(x, current.conv_caches, 3, self.conv4, self.bn4, self.relu4)
 
-        self._pool2_buf.append(x)
-        if len(self._pool2_buf) < 2:
-            return None
-        x = torch.stack(self._pool2_buf, dim=0).amax(dim=0)
-        self._pool2_buf = []
-        return x
+        current.pool2_buf.append(x)
+        if len(current.pool2_buf) < 2:
+            return None, current
+        x = torch.stack(current.pool2_buf, dim=0).amax(dim=0)
+        current.pool2_buf = []
+        return x, current
 
 
 class ConvBlock1d(nn.Module):
