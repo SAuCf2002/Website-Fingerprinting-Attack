@@ -14,7 +14,7 @@ from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 
 from data_provider import DatasetMetadata, unpack_batch
-from engine.config import TrainConfig
+from engine.config import EngineConfig
 from engine.eval_loop import EvalResult
 from engine.hooks import ModelHooks
 from engine.optimizer import get_optimizer
@@ -22,6 +22,7 @@ from engine.prefix_supervision import sample_batch_prefixes
 from engine.scheduler import EarlyStopping, LearningRateScheduler
 from util.checkpoint import load_checkpoint_state_dict
 from util.metrics import primary_metric_name
+from util.workspace import RunWorkspace
 
 
 @dataclass(frozen=True)
@@ -43,14 +44,11 @@ def run_train_loop(
     model: nn.Module,
     train_loader: DataLoader,
     validate_fn: Callable[[], EvalResult],
-    train_config: TrainConfig,
-    batch_size: int,
-    use_amp: bool,
+    config: EngineConfig,
+    workspace: RunWorkspace,
     metadata: DatasetMetadata,
     device: torch.device,
     hooks: ModelHooks,
-    setting: str,
-    checkpoint_path: str | os.PathLike[str],
     pretrained_best_score: float | None = None,
 ) -> TrainStats:
     """执行单循环训练流程并在结束时将验证集最优权重以 `strict=True` 重载回模型。
@@ -62,20 +60,23 @@ def run_train_loop(
         model (nn.Module): 已迁移至 `device` 的待训练模型。
         train_loader (DataLoader): 训练集数据加载器。
         validate_fn (Callable[[], EvalResult]): 每个 epoch 结束后触发验证评估的回调。
-        train_config (TrainConfig): 不可变训练专属超参配置。
-        batch_size (int): 训练批大小（用于空批错误诊断）。
-        use_amp (bool): 是否在 CUDA 上启用自动混合精度训练。
+        config (EngineConfig): 包含非空 `train: TrainConfig`、`batch_size` 与 `use_amp` 的引擎配置。
+        workspace (RunWorkspace): 本次迭代的隔离产物工作区（提供 `setting` 与 `checkpoint_path`）。
         metadata (DatasetMetadata): 训练集显式元数据。
         device (torch.device): 当前计算设备。
         hooks (ModelHooks): 模型钩子适配器。
-        setting (str): 当前实验唯一标识目录名（用于日志展示）。
-        checkpoint_path (str | os.PathLike[str]): 最佳权重保存路径（`.pth`）。
         pretrained_best_score (float | None): 可选续训历史最佳指标（用于初始化 `EarlyStopping`）。
 
     返回：
         TrainStats: 包含最终训练/验证损失、总耗时与实际完成轮数的不可变快照。
     """
-    ckpt_path = os.fspath(checkpoint_path)
+    train_config = config.train
+    if train_config is None:
+        raise RuntimeError("run_train_loop() requires EngineConfig.train to be set.")
+    batch_size = config.batch_size
+    use_amp = config.use_amp
+    setting = workspace.setting
+    ckpt_path = os.fspath(workspace.checkpoint_path)
     parent = os.path.dirname(ckpt_path)
     if parent:
         os.makedirs(parent, exist_ok=True)

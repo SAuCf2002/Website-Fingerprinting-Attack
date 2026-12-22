@@ -237,9 +237,8 @@ def test_non_finite_validation_loss_stops_training_early(tmp_path: Path) -> None
     workspace = RunWorkspace.for_setting(paths, "nan_eval")
 
     with Engine(config, model_factory=NanEvalModel) as engine:
-        engine.train(workspace)
-        assert engine._train_stats is not None
-        assert engine._train_stats.completed_epochs == 1
+        stats = engine.train(workspace)
+        assert stats.completed_epochs == 1
 
 
 def test_use_pretrained_resumes_from_workspace_checkpoint(tmp_path: Path) -> None:

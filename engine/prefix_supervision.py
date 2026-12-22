@@ -14,6 +14,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from engine.hooks import normalize_classification_targets
+
 
 def downsample_padding_mask(padding_mask: torch.Tensor, target_len: int) -> torch.Tensor:
     """将输入级布尔有效掩码 `(B, L_in)` 下采样对齐为输出序列长度 `(B, target_len)`。
@@ -107,25 +109,23 @@ def compute_masked_prefix_loss(
     batch_size = int(outputs.shape[0])
     device = outputs.device
     mask_bool = valid_mask.to(device=device, dtype=torch.bool)
-    target = labels.to(device=device)
     is_multitab = num_tabs > 1
 
-    if is_multitab:
-        if target.ndim != 2 or target.shape != (batch_size, outputs.shape[2]):
-            raise ValueError(
-                f"Multi-label targets must have shape ({batch_size}, {outputs.shape[2]}), "
-                f"got {tuple(target.shape)}."
-            )
-        target_float = target.float()
-        if label_smoothing > 0.0:
-            # 将二值目标 0/1 向 0.5 收缩，与 ClassificationLoss 保持一致
-            target_float = target_float * (1.0 - label_smoothing) + 0.5 * label_smoothing
-    else:
-        flat_target = target.long().reshape(-1)
-        if flat_target.shape[0] != batch_size:
-            raise ValueError(
-                f"Single-label targets must contain {batch_size} entries, got {flat_target.shape[0]}."
-            )
+    if is_multitab and (labels.ndim != 2 or labels.shape != (batch_size, outputs.shape[2])):
+        raise ValueError(
+            f"Multi-label targets must have shape ({batch_size}, {outputs.shape[2]}), "
+            f"got {tuple(labels.shape)}."
+        )
+    normalized_target = normalize_classification_targets(
+        labels,
+        device=device,
+        is_multitab=is_multitab,
+        label_smoothing=label_smoothing,
+    )
+    if not is_multitab and normalized_target.shape[0] != batch_size:
+        raise ValueError(
+            f"Single-label targets must contain {batch_size} entries, got {normalized_target.shape[0]}."
+        )
 
     sample_losses: list[torch.Tensor] = []
     for idx in range(batch_size):
@@ -144,10 +144,10 @@ def compute_masked_prefix_loss(
         # 仅按 selected gather 有效位置 logits，padding 位置完全不参与计算图
         selected_logits = outputs[idx, selected].float()
         if is_multitab:
-            expanded_target = target_float[idx : idx + 1].expand(selected_logits.shape[0], -1)
+            expanded_target = normalized_target[idx : idx + 1].expand(selected_logits.shape[0], -1)
             loss_i = F.multilabel_soft_margin_loss(selected_logits, expanded_target)
         else:
-            expanded_target = flat_target[idx : idx + 1].expand(selected_logits.shape[0])
+            expanded_target = normalized_target[idx : idx + 1].expand(selected_logits.shape[0])
             loss_i = F.cross_entropy(selected_logits, expanded_target, label_smoothing=label_smoothing)
         sample_losses.append(loss_i)
 

@@ -17,6 +17,39 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 
+def normalize_classification_targets(
+    labels: torch.Tensor,
+    *,
+    device: torch.device,
+    is_multitab: bool,
+    label_smoothing: float = 0.0,
+) -> torch.Tensor:
+    """将原始标签规范化为损失计算所需的设备、dtype、形状及可选多标签平滑形式。
+
+    使用时机：
+        由 `ClassificationLoss`（2D 默认损失）与 `engine.prefix_supervision.compute_masked_prefix_loss`
+        （3D 有效掩码前缀损失）共用，确保单/多标签目标转换与平滑规则保持单一事实来源。
+
+    参数：
+        labels (torch.Tensor): 真实标签；单标签为 `(B,)` 或 `(B, 1)`，多标签为 `(B, C)`。
+        device (torch.device): 目标计算设备（与 logits 一致）。
+        is_multitab (bool): 是否为多标签任务（`num_tabs > 1`）。
+        label_smoothing (float): 多标签平滑系数（仅在 `is_multitab=True` 时生效），默认 `0.0`。
+
+    返回：
+        torch.Tensor: 位于 `device` 上的规范化目标张量（单标签 `int64 (B,)`，多标签 `float32 (B, C)`）。
+    """
+    target = labels.to(device)
+    if is_multitab:
+        target_float = target.float()
+        if label_smoothing > 0.0:
+            # 将二值目标 0/1 向 0.5 收缩：y_smooth = y * (1 - eps) + 0.5 * eps
+            target_float = target_float * (1.0 - label_smoothing) + 0.5 * label_smoothing
+        return target_float
+    # 使用 reshape(-1) 而非 squeeze(-1)，确保 batch_size == 1 时 (1,) 标签不会被压成 0 维标量
+    return target.long().reshape(-1)
+
+
 class ClassificationLoss:
     """单标签与多标签通用分类损失模块（一次配置，训练/评估复用）。
 
@@ -72,15 +105,13 @@ class ClassificationLoss:
             torch.Tensor: 可反向传播的标量训练损失张量。
         """
         logits = outputs.float()
-        target = labels.to(outputs.device)
-        if self.is_multitab:
-            target_float = target.float()
-            if self.label_smoothing > 0.0:
-                # 将二值目标 0/1 向 0.5 收缩：y_smooth = y * (1 - eps) + 0.5 * eps
-                target_float = target_float * (1.0 - self.label_smoothing) + 0.5 * self.label_smoothing
-            return self._train_criterion(logits, target_float)
-        # 使用 reshape(-1) 而非 squeeze(-1)，确保 batch_size == 1 时 (1,) 标签不会被压成 0 维标量
-        return self._train_criterion(logits, target.long().reshape(-1))
+        target = normalize_classification_targets(
+            labels,
+            device=outputs.device,
+            is_multitab=self.is_multitab,
+            label_smoothing=self.label_smoothing,
+        )
+        return self._train_criterion(logits, target)
 
     def eval_loss(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         """计算单个验证或测试批次的标量损失（始终无标签平滑）。
@@ -96,10 +127,12 @@ class ClassificationLoss:
             torch.Tensor: 当前批次的无平滑标量评估损失张量。
         """
         logits = outputs.float()
-        target = labels.to(outputs.device)
-        if self.is_multitab:
-            return self._eval_criterion(logits, target.float())
-        return self._eval_criterion(logits, target.long().reshape(-1))
+        target = normalize_classification_targets(
+            labels,
+            device=outputs.device,
+            is_multitab=self.is_multitab,
+        )
+        return self._eval_criterion(logits, target)
 
 
 class ModelHooks:
