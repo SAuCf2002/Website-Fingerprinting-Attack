@@ -13,22 +13,24 @@ import torch.nn as nn
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 
-from data_provider import DatasetMetadata, unpack_batch
-from engine.config import TrainConfig
-from engine.eval_loop import EvalResult
-from engine.hooks import ModelHooks
+from data_provider import unpack_batch
+from engine.config import EngineConfig
+from engine.eval_loop import EvalResult, LoopContext
 from engine.optimizer import get_optimizer
+from engine.prefix_supervision import sample_batch_prefixes
 from engine.scheduler import EarlyStopping, LearningRateScheduler
 from util.checkpoint import load_checkpoint_state_dict
 from util.metrics import primary_metric_name
+from util.workspace import RunWorkspace
 
 
 @dataclass(frozen=True)
 class TrainStats:
-    """单次训练结束后的不可变统计快照（替代散落在实例上的可变 `last_*` 字段）。
+    """单次训练结束后的不可变统计快照（由 `Engine.train()` 显式返回）。
 
     使用时机：
-        由 `run_train_loop` 返回并保存于 `Engine`，供后续 `test()` 写入评估报告。
+        由 `run_train_loop` 返回并经 `Engine.train()` 显式传递给 `Engine.test()` 写入评估报告，
+        避免依赖隐藏实例状态。
     """
 
     last_train_loss: float
@@ -38,18 +40,12 @@ class TrainStats:
 
 
 def run_train_loop(
+    ctx: LoopContext,
     *,
-    model: nn.Module,
     train_loader: DataLoader,
     validate_fn: Callable[[], EvalResult],
-    train_config: TrainConfig,
-    batch_size: int,
-    use_amp: bool,
-    metadata: DatasetMetadata,
-    device: torch.device,
-    hooks: ModelHooks,
-    setting: str,
-    checkpoint_path: str | os.PathLike[str],
+    config: EngineConfig,
+    workspace: RunWorkspace,
     pretrained_best_score: float | None = None,
 ) -> TrainStats:
     """执行单循环训练流程并在结束时将验证集最优权重以 `strict=True` 重载回模型。
@@ -58,23 +54,27 @@ def run_train_loop(
         由 `Engine.train()` 调用。
 
     参数：
-        model (nn.Module): 已迁移至 `device` 的待训练模型。
+        ctx (LoopContext): 包含模型、设备、钩子、元数据、AMP 开关的共享内部运行上下文。
         train_loader (DataLoader): 训练集数据加载器。
         validate_fn (Callable[[], EvalResult]): 每个 epoch 结束后触发验证评估的回调。
-        train_config (TrainConfig): 不可变训练专属超参配置。
-        batch_size (int): 训练批大小（用于空批错误诊断）。
-        use_amp (bool): 是否在 CUDA 上启用自动混合精度训练。
-        metadata (DatasetMetadata): 训练集显式元数据。
-        device (torch.device): 当前计算设备。
-        hooks (ModelHooks): 模型钩子适配器。
-        setting (str): 当前实验唯一标识目录名（用于日志展示）。
-        checkpoint_path (str | os.PathLike[str]): 最佳权重保存路径（`.pth`）。
+        config (EngineConfig): 包含非空 `train: TrainConfig` 与 `batch_size` 的引擎配置。
+        workspace (RunWorkspace): 本次迭代的隔离产物工作区（提供 `setting` 与 `checkpoint_path`）。
         pretrained_best_score (float | None): 可选续训历史最佳指标（用于初始化 `EarlyStopping`）。
 
     返回：
         TrainStats: 包含最终训练/验证损失、总耗时与实际完成轮数的不可变快照。
     """
-    ckpt_path = os.fspath(checkpoint_path)
+    train_config = config.train
+    if train_config is None:
+        raise RuntimeError("run_train_loop() requires EngineConfig.train to be set.")
+    model = ctx.model
+    device = ctx.device
+    hooks = ctx.hooks
+    metadata = ctx.metadata
+    batch_size = config.batch_size
+    use_amp = ctx.use_amp
+    setting = workspace.setting
+    ckpt_path = os.fspath(workspace.checkpoint_path)
     parent = os.path.dirname(ckpt_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -129,6 +129,13 @@ def run_train_loop(
 
         for step_idx, batch_data in enumerate(train_loader):
             batch_x, labels, padding_mask = unpack_batch(device, batch_data)
+            if train_config.prefix_sampling:
+                # 仅在训练期显式启用在线前缀采样；验证/测试与默认单位置模型不受影响
+                batch_x, padding_mask = sample_batch_prefixes(
+                    batch_x,
+                    padding_mask,
+                    min_prefix_len=train_config.min_prefix_len,
+                )
             with amp_context:
                 outputs = model(batch_x, padding_mask)
                 loss = hooks.compute_train_loss(outputs, labels, padding_mask)

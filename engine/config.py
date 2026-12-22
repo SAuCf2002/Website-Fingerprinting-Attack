@@ -35,12 +35,16 @@ class TrainConfig:
     grad_clip_norm: float
     shuffle_val: bool
     max_samples: int | float | None
+    prefix_sampling: bool
+    min_prefix_len: int
 
     def __post_init__(self) -> None:
         if self.gradient_accumulation_steps < 1:
             raise ValueError(
                 f"gradient_accumulation_steps must be >= 1, got {self.gradient_accumulation_steps}."
             )
+        if self.min_prefix_len < 1:
+            raise ValueError(f"min_prefix_len must be >= 1, got {self.min_prefix_len}.")
 
 
 @dataclass(frozen=True)

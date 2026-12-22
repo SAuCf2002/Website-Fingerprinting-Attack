@@ -4,26 +4,12 @@ from __future__ import annotations
 from pathlib import Path
 import pickle
 
-import h5py
 import numpy as np
 import pytest
 import torch
 
+from conftest import write_h5_split as _write_h5_split
 from data_provider import DatasetMetadata, FeatureDataBundle, FeatureDataset, unpack_batch
-
-
-def _write_h5_split(
-    path: Path,
-    X: np.ndarray,
-    y: np.ndarray,
-    last_indexs: np.ndarray | None = None,
-) -> None:
-    """在临时目录中写入最小合成 H5 Model Feature Dataset。"""
-    with h5py.File(path, "w") as handle:
-        handle.create_dataset("X", data=X.astype(np.float32))
-        handle.create_dataset("y", data=y)
-        if last_indexs is not None:
-            handle.create_dataset("last_indexs", data=last_indexs.astype(np.int64))
 
 
 def test_h5_single_label_metadata_and_read_only(tmp_path: Path) -> None:

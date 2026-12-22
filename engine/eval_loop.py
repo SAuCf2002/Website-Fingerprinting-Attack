@@ -16,6 +16,23 @@ from util.metrics import EvalMetrics, get_metrics
 
 
 @dataclass(frozen=True)
+class LoopContext:
+    """引擎内部训练与评估循环共享的不可变运行上下文。
+
+    使用时机：
+        由 `Engine._build_loop_context` 一次性组装并传入 `run_train_loop` 与 `run_eval_loop`，
+        收窄内部循环参数列表，避免在 `Engine` 与循环之间散弹式透传相同依赖。
+    """
+
+    model: nn.Module
+    device: torch.device
+    hooks: ModelHooks
+    metadata: DatasetMetadata
+    use_amp: bool
+    train_loader_provider: Callable[[], DataLoader]
+
+
+@dataclass(frozen=True)
 class EvalResult:
     """单次验证或测试评估的不可变汇总结果。
 
@@ -31,14 +48,9 @@ class EvalResult:
 
 
 def run_eval_loop(
+    ctx: LoopContext,
     *,
-    model: nn.Module,
     loader: DataLoader,
-    device: torch.device,
-    hooks: ModelHooks,
-    metadata: DatasetMetadata,
-    use_amp: bool,
-    train_loader_provider: Callable[[], DataLoader],
 ) -> EvalResult:
     """在指定 DataLoader 上执行只读无梯度前向评估，返回全量 logits、标签、加权损失与指标。
 
@@ -46,20 +58,15 @@ def run_eval_loop(
         训练循环每轮验证（经 `run_train_loop`）以及 `Engine.validate()` / `Engine.test()` 调用。
 
     参数：
-        model (nn.Module): 待评估模型。
+        ctx (LoopContext): 包含模型、设备、钩子、元数据、AMP 开关与惰性训练集回调的内部上下文。
         loader (DataLoader): 验证集或测试集数据加载器。
-        device (torch.device): 当前计算设备（CUDA GPU 或显式指定的测试 CPU）。
-        hooks (ModelHooks): 模型钩子适配器（负责可选 `prepare_eval`、评估损失与 logits 提取）。
-        metadata (DatasetMetadata): 数据集元数据（用于计算单/多标签指标）。
-        use_amp (bool): 是否在 CUDA 上启用自动混合精度推理。
-        train_loader_provider (Callable[[], DataLoader]): 惰性提供训练集加载器的回调（仅在模型声明 `prepare_eval` 时触发）。
 
     返回：
         EvalResult: 包含 CPU 上汇总后的 `logits`、`labels`、样本加权平均 `loss` 与 `metrics` 字典。
     """
-    hooks.prepare_eval(train_loader_provider, device)
-    model.eval()
-    amp_context = autocast("cuda") if (use_amp and device.type == "cuda") else nullcontext()
+    ctx.hooks.prepare_eval(ctx.train_loader_provider, ctx.device)
+    ctx.model.eval()
+    amp_context = autocast("cuda") if (ctx.use_amp and ctx.device.type == "cuda") else nullcontext()
 
     all_logits: list[torch.Tensor] = []
     all_labels: list[torch.Tensor] = []
@@ -68,12 +75,12 @@ def run_eval_loop(
 
     with torch.no_grad():
         for batch_data in loader:
-            batch_x, labels, padding_mask = unpack_batch(device, batch_data)
+            batch_x, labels, padding_mask = unpack_batch(ctx.device, batch_data)
             with amp_context:
-                raw_outputs = model(batch_x, padding_mask)
-                loss = hooks.compute_eval_loss(raw_outputs, labels, padding_mask)
+                raw_outputs = ctx.model(batch_x, padding_mask)
+                loss = ctx.hooks.compute_eval_loss(raw_outputs, labels, padding_mask)
 
-            logits = hooks.extract_logits(raw_outputs)
+            logits = ctx.hooks.extract_logits(raw_outputs)
             batch_size = int(labels.shape[0])
             weighted_loss_sum += float(loss.detach().item()) * batch_size
             total_samples += batch_size
@@ -87,7 +94,7 @@ def run_eval_loop(
         cat_logits,
         cat_labels,
         avg_loss,
-        num_tabs=metadata.num_tabs,
-        num_classes=metadata.num_class,
+        num_tabs=ctx.metadata.num_tabs,
+        num_classes=ctx.metadata.num_class,
     )
     return EvalResult(logits=cat_logits, labels=cat_labels, loss=avg_loss, metrics=metrics)

@@ -9,7 +9,7 @@ import torch.nn as nn
 
 from data_provider import DatasetMetadata, FeatureDataBundle
 from engine.config import EngineConfig, build_model
-from engine.eval_loop import EvalResult, run_eval_loop
+from engine.eval_loop import EvalResult, LoopContext, run_eval_loop
 from engine.hooks import ModelHooks
 from engine.train_loop import TrainStats, run_train_loop
 from util.metrics import EvalMetrics, dump_probs
@@ -68,11 +68,18 @@ class Engine:
                 num_tabs=self.metadata.num_tabs,
                 label_smoothing=0.0 if train_cfg is None else train_cfg.label_smoothing,
             )
+            self._loop_ctx = LoopContext(
+                model=self.model,
+                device=self.device,
+                hooks=self._hooks,
+                metadata=self.metadata,
+                use_amp=config.use_amp,
+                train_loader_provider=self._data.get_or_open_eval_train_loader,
+            )
         except Exception:
             # 模型构造或设备迁移失败时立即释放已打开的只读 HDF5 句柄
             self._data.close()
             raise
-        self._train_stats: TrainStats | None = None
 
     def run(
         self,
@@ -104,9 +111,10 @@ class Engine:
         if resolution.state_dict is not None:
             self.model.load_state_dict(resolution.state_dict, strict=True)
 
+        train_stats: TrainStats | None = None
         if self.config.is_training:
             print("========== Start Training ==========")
-            self.train(
+            train_stats = self.train(
                 workspace,
                 pretrained_best_score=resolution.best_score,
             )
@@ -116,7 +124,11 @@ class Engine:
             reported_checkpoint = resolution.loaded_path
 
         print("========== Start Testing ==========")
-        metrics = self.test(workspace, checkpoint_file=reported_checkpoint)
+        metrics = self.test(
+            workspace,
+            checkpoint_file=reported_checkpoint,
+            train_stats=train_stats,
+        )
 
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -127,8 +139,8 @@ class Engine:
         workspace: RunWorkspace,
         *,
         pretrained_best_score: float | None = None,
-    ) -> nn.Module:
-        """执行训练主循环并记录不可变 `TrainStats`，结束时重载验证集最优权重。
+    ) -> TrainStats:
+        """执行训练主循环并返回不可变 `TrainStats`，结束时重载验证集最优权重。
 
         使用时机：
             由 `run()` 在训练模式下调用，或由细粒度测试直接调用。
@@ -138,29 +150,21 @@ class Engine:
             pretrained_best_score (float | None): 可选续训历史最佳指标。
 
         返回：
-            nn.Module: 已加载验证集最优权重的模型实例。
+            TrainStats: 包含最终训练/验证损失、总耗时与实际完成轮数的不可变快照。
         """
-        train_cfg = self.config.train
         train_loader = self._data.train_loader
         val_loader = self._data.val_loader
-        if train_cfg is None or train_loader is None or val_loader is None:
+        if not self.config.is_training or train_loader is None or val_loader is None:
             raise RuntimeError("train() requires EngineConfig.train with TRAIN and VAL dataloaders.")
 
-        self._train_stats = run_train_loop(
-            model=self.model,
+        return run_train_loop(
+            self._loop_ctx,
             train_loader=train_loader,
             validate_fn=self._evaluate_val,
-            train_config=train_cfg,
-            batch_size=self.config.batch_size,
-            use_amp=self.config.use_amp,
-            metadata=self.metadata,
-            device=self.device,
-            hooks=self._hooks,
-            setting=workspace.setting,
-            checkpoint_path=workspace.checkpoint_path,
+            config=self.config,
+            workspace=workspace,
             pretrained_best_score=pretrained_best_score,
         )
-        return self.model
 
     def _evaluate_val(self) -> EvalResult:
         """在验证集上执行无梯度评估并返回完整 `EvalResult`。
@@ -177,15 +181,7 @@ class Engine:
         val_loader = self._data.val_loader
         if val_loader is None:
             raise RuntimeError("validate() requires a VAL dataloader (is_training=True).")
-        return run_eval_loop(
-            model=self.model,
-            loader=val_loader,
-            device=self.device,
-            hooks=self._hooks,
-            metadata=self.metadata,
-            use_amp=self.config.use_amp,
-            train_loader_provider=self._data.get_or_open_eval_train_loader,
-        )
+        return run_eval_loop(self._loop_ctx, loader=val_loader)
 
     def validate(self) -> EvalMetrics:
         """在验证集上评估当前模型并返回不可变 `EvalMetrics`。
@@ -206,6 +202,7 @@ class Engine:
         workspace: RunWorkspace,
         *,
         checkpoint_file: str | os.PathLike[str] | None = None,
+        train_stats: TrainStats | None = None,
     ) -> EvalMetrics:
         """在测试集上评估模型、可选导出概率分布，并委托工作区打印与持久化评估报告。
 
@@ -215,19 +212,12 @@ class Engine:
         参数：
             workspace (RunWorkspace): 本次迭代的隔离产物工作区。
             checkpoint_file (str | os.PathLike[str] | None): 可选实际评估权重路径，仅用于记录文件体积。
+            train_stats (TrainStats | None): 可选由 `train()` 返回的训练统计快照，用于写入报告。
 
         返回：
             EvalMetrics: 测试集强类型评估指标对象。
         """
-        eval_result = run_eval_loop(
-            model=self.model,
-            loader=self._data.test_loader,
-            device=self.device,
-            hooks=self._hooks,
-            metadata=self.metadata,
-            use_amp=self.config.use_amp,
-            train_loader_provider=self._data.get_or_open_eval_train_loader,
-        )
+        eval_result = run_eval_loop(self._loop_ctx, loader=self._data.test_loader)
 
         if self.config.dump_probs_path is not None:
             dump_probs(
@@ -238,15 +228,14 @@ class Engine:
             )
 
         num_params = sum(param.numel() for param in self.model.parameters())
-        stats = self._train_stats
         summary = RunSummary(
             setting=workspace.setting,
             metrics=eval_result.metrics,
             num_params=num_params,
-            train_loss=None if stats is None else stats.last_train_loss,
-            vali_loss=None if stats is None else stats.last_vali_loss,
-            total_train_time=None if stats is None else stats.total_train_time,
-            train_epochs=None if stats is None else stats.completed_epochs,
+            train_loss=None if train_stats is None else train_stats.last_train_loss,
+            vali_loss=None if train_stats is None else train_stats.last_vali_loss,
+            total_train_time=None if train_stats is None else train_stats.total_train_time,
+            train_epochs=None if train_stats is None else train_stats.completed_epochs,
             checkpoint_file=checkpoint_file,
         )
         workspace.record_result(summary)

@@ -3,24 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
-import numpy as np
-
+from conftest import create_synthetic_dataset
 import run
-
-
-def _write_synthetic_df_h5(dataset_dir: Path, num_samples: int = 4, num_class: int = 2) -> None:
-    """在临时目录中写入最小合成 DF 数据集（TRAIN/VALID/TEST）。"""
-    rng = np.random.default_rng(123)
-    dataset_dir.mkdir(parents=True, exist_ok=True)
-    for split in ("TRAIN", "VALID", "TEST"):
-        X = rng.choice([-1.0, 1.0], size=(num_samples, 5000, 1)).astype(np.float32)
-        y = np.arange(num_samples, dtype=np.int64) % num_class
-        last_indexs = np.full(num_samples, 4999, dtype=np.int64)
-        with h5py.File(dataset_dir / f"{split}.h5", "w") as handle:
-            handle.create_dataset("X", data=X)
-            handle.create_dataset("y", data=y)
-            handle.create_dataset("last_indexs", data=last_indexs)
 
 
 def test_cli_train_then_eval_end_to_end_with_log_redirection(tmp_path: Path) -> None:
@@ -29,7 +13,14 @@ def test_cli_train_then_eval_end_to_end_with_log_redirection(tmp_path: Path) -> 
     ckpt_root = tmp_path / "checkpoints"
     out_root = tmp_path / "results"
     dataset_id = "DF_Synth_Unit"
-    _write_synthetic_df_h5(data_root / dataset_id, num_samples=4, num_class=2)
+    create_synthetic_dataset(
+        data_root / dataset_id,
+        num_samples=4,
+        seq_len=5000,
+        num_channels=1,
+        num_class=2,
+        seed=123,
+    )
 
     train_argv = [
         "--model", "DF",
