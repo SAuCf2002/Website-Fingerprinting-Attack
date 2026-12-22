@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -20,76 +21,71 @@ from model import REGISTERED_MODELS, get_model_class
 from util.checkpoint import load_checkpoint_state_dict
 from util.workspace import RunWorkspace
 
-EARLY_BASELINES: tuple[tuple[str, int, int, str, float, dict[str, int]], ...] = (
-    ("AWF", 3_000, 1, "RMSprop", 8e-4, {}),
-    ("TikTok", 5_000, 1, "Adamax", 2e-3, {}),
-    ("VarCNN", 5_000, 2, "Adam", 1e-3, {}),
-    ("ARES", 10_000, 1, "Adam", 5e-4, {}),
-    ("TMWF", 30_720, 1, "Adam", 5e-4, {"num_tabs": 1}),
+
+@dataclass(frozen=True)
+class BaselineSpec:
+    """单个早期基线模型的契约测试规格。"""
+
+    name: str
+    seq_len: int
+    num_channels: int
+    optimizer: str
+    learning_rate: float
+    extra_init: dict[str, int] = field(default_factory=dict)
+
+
+EARLY_BASELINES: tuple[BaselineSpec, ...] = (
+    BaselineSpec("AWF", 3_000, 1, "RMSprop", 8e-4),
+    BaselineSpec("TikTok", 5_000, 1, "Adamax", 2e-3),
+    BaselineSpec("VarCNN", 5_000, 2, "Adam", 1e-3),
+    BaselineSpec("ARES", 10_000, 1, "Adam", 5e-4),
+    BaselineSpec("TMWF", 30_720, 1, "Adam", 5e-4, {"num_tabs": 1}),
 )
 
 
-@pytest.mark.parametrize(
-    ("model_name", "seq_len", "num_channels", "_opt", "_lr", "extra_init"),
-    EARLY_BASELINES,
-)
-def test_early_baseline_registry_forward_and_validation(
-    model_name: str,
-    seq_len: int,
-    num_channels: int,
-    _opt: str,
-    _lr: float,
-    extra_init: dict[str, int],
-) -> None:
+@pytest.mark.parametrize("spec", EARLY_BASELINES, ids=lambda item: item.name)
+def test_early_baseline_registry_forward_and_validation(spec: BaselineSpec) -> None:
     """验证 5 个基线模型均已注册、拒绝缺失必选参数、前向形状正确且拦截非法输入。"""
-    assert model_name in REGISTERED_MODELS
-    model_cls = get_model_class(model_name)
+    assert spec.name in REGISTERED_MODELS
+    model_cls = get_model_class(spec.name)
 
     # 遵循单一事实来源原则：缺失 seq_len 等必选维度参数时必须快速抛出 TypeError
     with pytest.raises(TypeError):
         model_cls(num_class=4)
 
-    model = model_cls(num_class=5, seq_len=seq_len, **extra_init).eval()
-    x = torch.randn(2, seq_len, num_channels)
-    mask = torch.ones(2, seq_len, dtype=torch.bool)
+    model = model_cls(num_class=5, seq_len=spec.seq_len, **spec.extra_init).eval()
+    x = torch.randn(2, spec.seq_len, spec.num_channels)
+    mask = torch.ones(2, spec.seq_len, dtype=torch.bool)
     with torch.no_grad():
         logits = model(x, mask)
     assert logits.shape == (2, 5)
     assert torch.isfinite(logits).all()
 
     with pytest.raises(ValueError, match="num_class"):
-        model_cls(num_class=0, seq_len=seq_len, **extra_init)
+        model_cls(num_class=0, seq_len=spec.seq_len, **spec.extra_init)
     with pytest.raises(ValueError, match="seq_len"):
-        model_cls(num_class=5, seq_len=seq_len - 10, **extra_init)
+        model_cls(num_class=5, seq_len=spec.seq_len - 10, **spec.extra_init)
     with pytest.raises(ValueError, match="expects"):
-        model(torch.randn(2, seq_len, num_channels + 1))
+        model(torch.randn(2, spec.seq_len, spec.num_channels + 1))
 
 
-@pytest.mark.parametrize(
-    ("model_name", "seq_len", "num_channels", "_opt", "_lr", "extra_init"),
-    EARLY_BASELINES,
-)
+@pytest.mark.parametrize("spec", EARLY_BASELINES, ids=lambda item: item.name)
 def test_early_baseline_strict_checkpoint_roundtrip(
     tmp_path: Path,
-    model_name: str,
-    seq_len: int,
-    num_channels: int,
-    _opt: str,
-    _lr: float,
-    extra_init: dict[str, int],
+    spec: BaselineSpec,
 ) -> None:
     """验证 5 个基线模型保存的 state_dict 均可通过 strict=True 精确重载并复现前向输出。"""
     torch.manual_seed(123)
-    model_cls = get_model_class(model_name)
-    source = model_cls(num_class=4, seq_len=seq_len, **extra_init).eval()
-    probe = torch.randn(2, seq_len, num_channels)
+    model_cls = get_model_class(spec.name)
+    source = model_cls(num_class=4, seq_len=spec.seq_len, **spec.extra_init).eval()
+    probe = torch.randn(2, spec.seq_len, spec.num_channels)
     with torch.no_grad():
         expected = source(probe)
 
-    ckpt_path = tmp_path / f"{model_name.lower()}_checkpoint.pth"
+    ckpt_path = tmp_path / f"{spec.name.lower()}_checkpoint.pth"
     torch.save(source.state_dict(), ckpt_path)
 
-    restored = model_cls(num_class=4, seq_len=seq_len, **extra_init).eval()
+    restored = model_cls(num_class=4, seq_len=spec.seq_len, **spec.extra_init).eval()
     state_dict = load_checkpoint_state_dict(ckpt_path, map_location="cpu")
     restored.load_state_dict(state_dict, strict=True)
     with torch.no_grad():
@@ -133,37 +129,29 @@ def test_tmwf_supports_multitab_queries_and_rejects_invalid_num_tabs() -> None:
     assert torch.isfinite(logits).all()
 
 
-@pytest.mark.parametrize(
-    ("model_name", "seq_len", "num_channels", "optimizer_name", "lr", "_extra_init"),
-    EARLY_BASELINES,
-)
+@pytest.mark.parametrize("spec", EARLY_BASELINES, ids=lambda item: item.name)
 def test_early_baseline_end_to_end_engine_train_and_eval(
     tmp_path: Path,
-    model_name: str,
-    seq_len: int,
-    num_channels: int,
-    optimizer_name: str,
-    lr: float,
-    _extra_init: dict[str, int],
+    spec: BaselineSpec,
 ) -> None:
     """验证 5 个基线模型均可通过统一 Engine 完成合成特征集训练、权重落盘与纯评估重载。"""
     paths = make_paths(tmp_path)
-    dataset_id = f"SYN_{model_name}"
+    dataset_id = f"SYN_{spec.name}"
     dataset_dir = paths.data_root / dataset_id
     # TMWF 额外覆盖多标签（num_tabs=2）路径以同时校验 query_pos_embed 透传与 MultiLabelSoftMarginLoss
-    num_tabs = 2 if model_name == "TMWF" else 1
+    num_tabs = 2 if spec.name == "TMWF" else 1
     create_synthetic_dataset(
         dataset_dir,
         num_samples=4,
-        seq_len=seq_len,
-        num_channels=num_channels,
+        seq_len=spec.seq_len,
+        num_channels=spec.num_channels,
         num_class=4,
         num_tabs=num_tabs,
     )
 
     workspace = RunWorkspace.from_params(
         paths,
-        model=model_name,
+        model=spec.name,
         dataset_id=dataset_id,
         description="smoke",
         weight_decay=0.0,
@@ -172,12 +160,12 @@ def test_early_baseline_end_to_end_engine_train_and_eval(
     )
     train_cfg = make_engine_config(
         dataset_dir,
-        model=model_name,
+        model=spec.name,
         is_training=True,
         train_overrides={
             "train_epochs": 1,
-            "optimizer": optimizer_name,
-            "learning_rate": lr,
+            "optimizer": spec.optimizer,
+            "learning_rate": spec.learning_rate,
         },
     )
     with Engine(train_cfg) as engine:
@@ -187,7 +175,7 @@ def test_early_baseline_end_to_end_engine_train_and_eval(
     assert train_metrics.primary_score >= 0.0
 
     # 纯评估模式从落盘权重 strict=True 重载并复现测试结果
-    eval_cfg = make_engine_config(dataset_dir, model=model_name, is_training=False)
+    eval_cfg = make_engine_config(dataset_dir, model=spec.name, is_training=False)
     with Engine(eval_cfg) as engine:
         eval_metrics = engine.run(workspace)
     assert eval_metrics.primary_score == pytest.approx(train_metrics.primary_score)

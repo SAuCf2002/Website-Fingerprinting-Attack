@@ -22,6 +22,7 @@ NUM_HEADS = 8
 NUM_LAYERS = 2
 TOP_M = 20
 ATTN_DROPOUT = 0.1
+DROP_PATH = 0.1
 
 
 def _divide_segments(x: torch.Tensor) -> torch.Tensor:
@@ -81,8 +82,10 @@ class Model(nn.Module):
             num_layers=NUM_LAYERS,
             dim_feedforward=EMBED_DIM * 4,
             dropout=ATTN_DROPOUT,
+            drop_path=DROP_PATH,
             top_m=TOP_M,
         )
+        # 保留 `mlp` 命名以与旧版 ARES checkpoint 键名零重映射对齐
         self.mlp = nn.Linear(EMBED_DIM, num_class)
 
     def forward(

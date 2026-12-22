@@ -9,7 +9,7 @@ from collections.abc import Sequence
 
 from run_configs.launcher import CommandRunner, ModelLaunchSpec, ParamValue, run_model_launcher
 
-# VarCNN 专属训练配置（与 run.py 通用默认值一致的参数不在此重复声明）
+# VarCNN 论文完整训练超参配置（显式固化以便实验复现与手动扫参）
 VARCNN_BASE_ARGS: dict[str, ParamValue] = {
     "model": "VarCNN",
     "optimizer": "Adam",

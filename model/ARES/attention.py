@@ -124,14 +124,11 @@ class TopMAttention(nn.Module):
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
-        """对线性层采用截断正态初始化（std=0.02），对归一化层按标准单位初始化。"""
+        """对内部线性层采用截断正态初始化（std=0.02）并将偏置置零。"""
         if isinstance(module, nn.Linear):
             nn.init.trunc_normal_(module.weight, std=0.02)
             if module.bias is not None:
                 nn.init.constant_(module.bias, 0.0)
-        elif isinstance(module, nn.LayerNorm):
-            nn.init.constant_(module.bias, 0.0)
-            nn.init.constant_(module.weight, 1.0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """计算 Top-M 稀疏自注意力输出。
@@ -175,6 +172,7 @@ class MHSABlock(nn.Module):
         num_heads: int,
         dim_feedforward: int,
         dropout: float,
+        drop_path: float,
         top_m: int,
     ) -> None:
         """初始化单个 Pre-LN Top-M 注意力块。
@@ -184,6 +182,7 @@ class MHSABlock(nn.Module):
             num_heads (int): 多头注意力头数。
             dim_feedforward (int): 前馈网络隐藏层维度。
             dropout (float): 注意力与前馈网络 Dropout 概率。
+            drop_path (float): 残差分支随机丢弃（DropPath）概率。
             top_m (int): Top-M 稀疏保留数。
 
         返回：
@@ -191,13 +190,13 @@ class MHSABlock(nn.Module):
         """
         super().__init__()
         self.attn = TopMAttention(embed_dim, num_heads, dropout, top_m)
-        self.drop_path = DropPath(0.1)
+        self.drop_path = DropPath(drop_path)
         self.norm1 = nn.LayerNorm(embed_dim)
         self.norm2 = nn.LayerNorm(embed_dim)
         self.mlp = Mlp(
             in_features=embed_dim,
             hidden_features=dim_feedforward,
-            drop=0.1,
+            drop=dropout,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -230,6 +229,7 @@ class TopMMHSA(nn.Module):
         num_layers: int,
         dim_feedforward: int,
         dropout: float,
+        drop_path: float,
         top_m: int,
     ) -> None:
         """初始化 `num_layers` 层 `MHSABlock`。
@@ -239,7 +239,8 @@ class TopMMHSA(nn.Module):
             num_heads (int): 注意力头数。
             num_layers (int): 编码块堆叠层数。
             dim_feedforward (int): 前馈隐藏层维度。
-            dropout (float): 注意力 Dropout 概率。
+            dropout (float): 注意力与前馈网络 Dropout 概率。
+            drop_path (float): 残差分支随机丢弃（DropPath）概率。
             top_m (int): 每行保留的最大注意力数。
 
         返回：
@@ -248,7 +249,7 @@ class TopMMHSA(nn.Module):
         super().__init__()
         self.nets = nn.ModuleList(
             [
-                MHSABlock(embed_dim, num_heads, dim_feedforward, dropout, top_m)
+                MHSABlock(embed_dim, num_heads, dim_feedforward, dropout, drop_path, top_m)
                 for _ in range(num_layers)
             ]
         )

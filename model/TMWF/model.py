@@ -59,6 +59,7 @@ class Model(nn.Module):
         nn.init.normal_(self.pos_embed)
         self.query_pos_embed = nn.Parameter(torch.empty(num_tabs, EMBED_DIM))
         nn.init.normal_(self.query_pos_embed)
+        # 保留 `blocks` 命名以与旧版 TMWF checkpoint 键名零重映射对齐
         self.blocks = Transformer(
             embed_dim=EMBED_DIM,
             num_heads=NUM_HEADS,
