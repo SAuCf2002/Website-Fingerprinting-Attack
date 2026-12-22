@@ -7,7 +7,7 @@ from util.metrics import (
     EvalMetrics,
     classification_metrics,
     dump_probs,
-    get_metrics,
+    compute_eval_metrics,
     micro_average_precision,
     micro_pr_curve,
     primary_metric_name,
@@ -50,7 +50,7 @@ def test_classification_metrics_handles_degenerate_single_class_cases():
     assert wrong["fpr"] == pytest.approx(0.25)
 
 
-def test_get_metrics_dispatches_single_and_multi_tab():
+def test_compute_eval_metrics_dispatches_single_and_multi_tab():
     logits = torch.tensor(
         [
             [2.0, 2.0, 0.0, -1.0],
@@ -64,7 +64,7 @@ def test_get_metrics_dispatches_single_and_multi_tab():
     preds = logits.softmax(dim=1).argmax(dim=1).numpy()
     expected = classification_metrics(preds, labels.flatten().numpy(), 1.234, 4)
     # num_classes defaults to outputs.shape[1]
-    single_metrics = get_metrics(logits, labels, 1.234, num_tabs=1)
+    single_metrics = compute_eval_metrics(logits, labels, 1.234, num_tabs=1)
     assert isinstance(single_metrics, EvalMetrics)
     assert single_metrics.as_dict() == expected
     assert single_metrics.primary_metric_name == "F1"
@@ -76,7 +76,7 @@ def test_get_metrics_dispatches_single_and_multi_tab():
     # Multi-tab worked example: 2 samples, 3 classes, top-2 exact matches
     mt_logits = torch.tensor([[3.0, 2.0, 0.1], [0.1, 3.0, 2.0]])
     mt_labels = torch.tensor([[1, 1, 0], [0, 1, 1]])
-    mt_metrics = get_metrics(mt_logits, mt_labels, 0.5, num_tabs=2)
+    mt_metrics = compute_eval_metrics(mt_logits, mt_labels, 0.5, num_tabs=2)
     assert isinstance(mt_metrics, EvalMetrics)
     assert mt_metrics.is_multitab
     assert mt_metrics.primary_metric_name == "AP@2"

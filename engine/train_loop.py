@@ -13,7 +13,7 @@ import torch.nn as nn
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 
-from data_provider import unpack_batch
+from data_provider import prepare_batch
 from engine.config import EngineConfig
 from engine.eval_loop import EvalResult, LoopContext
 from engine.optimizer import get_optimizer
@@ -128,7 +128,7 @@ def run_train_loop(
         optimizer.zero_grad(set_to_none=True)
 
         for step_idx, batch_data in enumerate(train_loader):
-            batch_x, labels, padding_mask = unpack_batch(device, batch_data)
+            batch_x, labels, padding_mask = prepare_batch(device, batch_data)
             if train_config.prefix_sampling:
                 # 仅在训练期显式启用在线前缀采样；验证/测试与默认单位置模型不受影响
                 batch_x, padding_mask = sample_batch_prefixes(

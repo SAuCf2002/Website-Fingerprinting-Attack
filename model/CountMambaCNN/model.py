@@ -590,3 +590,29 @@ class Model(nn.Module):
             self._stream_state = current
         result = (logits_list, confidences, positions)
         return (*result, current) if return_state else result
+
+    @torch.no_grad()
+    def stream_forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]:
+        """整条序列的严格因果 1/1 流式评测封装（自动重置缓存并前推整条序列）。
+
+        使用时机：
+            离线评测早期预测曲线（如 `incremental_inference.py`）时调用；
+            仅当 `count_attention_pools=(1, 1)`（严格因果模式）时允许进入。
+
+        参数：
+            x (torch.Tensor): 完整输入序列 `(B, L, input_rows)`（须为 float32 且处于 eval 模式）。
+            mask (torch.Tensor | None): 对应有效掩码 `(B, L)`；为 None 时默认全部有效。
+
+        返回：
+            tuple[list[torch.Tensor], list[torch.Tensor], list[int]]:
+                `(logits, confidences, positions)` 三元组。
+        """
+        if not self.causal:
+            raise RuntimeError("stream_forward requires count_attention_pools=1,1.")
+        self.reset_step_cache()
+        result = self.step(x, mask)
+        return result[0], result[1], result[2]

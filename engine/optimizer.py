@@ -6,7 +6,7 @@ from typing import Any
 import torch
 from torch import optim
 
-# 支持的优化器类型映射表
+# 支持的优化器类型映射表与注册名元组（供 CLI `--optimizer` 提前校验）
 _OPTIMIZER_MAP = {
     "AdamW": optim.AdamW,
     "Adam": optim.Adam,
@@ -14,23 +14,32 @@ _OPTIMIZER_MAP = {
     "Adamax": optim.Adamax,
     "RMSprop": optim.RMSprop,
 }
+SUPPORTED_OPTIMIZERS: tuple[str, ...] = tuple(_OPTIMIZER_MAP.keys())
 
 
-def _should_not_decay(name: str, param: torch.Tensor) -> bool:
+def _is_no_decay_param(
+    name: str,
+    param: torch.Tensor,
+    explicit_no_decay: set[str],
+) -> bool:
     """判断单个参数是否应豁免权重衰减（`weight_decay = 0.0`）。
 
     使用时机：
         内部辅助函数，由 `build_param_groups` 遍历每个可训练参数时调用。
-        遵循主流深度学习约定：偏置、1D 参数（含位置/缩放向量）、归一化层参数及显式标记参数不做权重衰减。
+        遵循主流深度学习约定：模型 `no_weight_decay()` 声明参数、偏置、1D 参数（含位置/缩放向量）、
+        归一化层参数及显式标记参数不做权重衰减。
 
     参数：
         name (str): 参数在模型中的完整名称（如 `'stages.0.norm.weight'`）。
         param (torch.Tensor): 参数张量本身。
+        explicit_no_decay (set[str]): 模型通过 `no_weight_decay()` 声明的免衰减参数名集合。
 
     返回：
         bool: True 表示豁免权重衰减（设为 `0.0`），False 表示施加常规 `weight_decay`。
     """
-    # 支持模型在特定参数上通过 param._no_weight_decay = True 显式声明免衰减（如 Mamba A_log / D）
+    # 支持模型通过 no_weight_decay() 或 param._no_weight_decay = True 显式声明免衰减
+    if name in explicit_no_decay or name.rsplit(".", 1)[-1] in explicit_no_decay:
+        return True
     if getattr(param, "_no_weight_decay", False):
         return True
     if param.ndim == 1:
@@ -56,6 +65,11 @@ def build_param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict
     返回：
         list[dict[str, Any]]: 非空的参数组列表，每项包含 `name`、`weight_decay`、`params`。
     """
+    no_weight_decay_fn = getattr(model, "no_weight_decay", None)
+    explicit_no_decay: set[str] = (
+        set(no_weight_decay_fn()) if callable(no_weight_decay_fn) else set()
+    )
+
     decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
 
@@ -63,7 +77,7 @@ def build_param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict
         # 跳过已冻结（requires_grad=False）的参数
         if not param.requires_grad:
             continue
-        if _should_not_decay(name, param):
+        if _is_no_decay_param(name, param, explicit_no_decay):
             no_decay_params.append(param)
         else:
             decay_params.append(param)

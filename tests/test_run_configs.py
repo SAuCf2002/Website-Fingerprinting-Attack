@@ -12,9 +12,14 @@ import sys
 import pytest
 
 import run
+from run_configs import ares as ares_launcher
+from run_configs import awf as awf_launcher
 from run_configs import countmamba as countmamba_launcher
 from run_configs import countmambacnn as countmambacnn_launcher
 from run_configs import df as df_launcher
+from run_configs import tiktok as tiktok_launcher
+from run_configs import tmwf as tmwf_launcher
+from run_configs import varcnn as varcnn_launcher
 from run_configs.launcher import (
     PROJECT_ROOT,
     LaunchStageSpec,
@@ -347,3 +352,38 @@ def test_multistage_launcher_chains_deterministic_checkpoint_in_dry_run_and_exec
             default_description="bad",
             stages=(LaunchStageSpec(name="only", chain_from_previous=True),),
         )
+
+
+@pytest.mark.parametrize(
+    ("launcher_mod", "expected_model", "expected_opt", "expected_lr", "expected_bs"),
+    [
+        (awf_launcher, "AWF", "RMSprop", 0.0008, 128),
+        (tiktok_launcher, "TikTok", "Adamax", 0.002, 128),
+        (varcnn_launcher, "VarCNN", "Adam", 0.001, 128),
+        (ares_launcher, "ARES", "Adam", 0.0005, 80),
+        (tmwf_launcher, "TMWF", "Adam", 0.0005, 128),
+    ],
+)
+def test_early_baseline_launchers_emit_valid_run_cli_args(
+    launcher_mod,
+    expected_model: str,
+    expected_opt: str,
+    expected_lr: float,
+    expected_bs: int,
+) -> None:
+    """验证 5 个早期基线扁平启动器发出的命令可被 run.build_parser() 无误解析且套件完整。"""
+    assert len(launcher_mod.STANDARD_DATASETS) == 9
+    assert len(launcher_mod.MULTITAB_DATASETS) == 8
+
+    recorded: list[list[str]] = []
+    assert launcher_mod.main(["--datasets", "SYN_DS", "--dry-run"], runner=lambda cmd, _cwd: recorded.append(cmd)) == 0
+    assert recorded == []
+
+    assert launcher_mod.main(["--datasets", "SYN_DS"], runner=lambda cmd, _cwd: recorded.append(cmd)) == 0
+    assert len(recorded) == 1
+    parsed = run.build_parser().parse_args(recorded[0][2:])
+    assert parsed.model == expected_model
+    assert parsed.dataset_id == "SYN_DS"
+    assert parsed.optimizer == expected_opt
+    assert parsed.learning_rate == pytest.approx(expected_lr)
+    assert parsed.batch_size == expected_bs

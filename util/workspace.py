@@ -23,7 +23,7 @@ class CheckpointResolution:
     """一次运行在启动阶段解析出的权重加载与保存信息快照。
 
     使用时机：
-        由 `RunWorkspace.resolve_checkpoint()` 返回，供 `Engine.run()` 决定加载哪些权重、
+        由 `RunWorkspace.prepare_checkpoint()` 返回，供 `Engine.run()` 决定加载哪些权重、
         是否继承历史早停基线，以及最终测试报告应统计哪个权重文件的磁盘体积。
     """
 
@@ -354,7 +354,7 @@ class RunWorkspace:
             sys.stderr = prev_stderr
             log_handle.close()
 
-    def resolve_checkpoint(
+    def prepare_checkpoint(
         self,
         *,
         is_training: bool,
@@ -458,7 +458,7 @@ class RunWorkspace:
         """从工作区 `test_results.txt` 中解析历史最佳核心指标（`F1` 或 `AP@K`）。
 
         使用时机：
-            同目录续训时由 `resolve_checkpoint()` 调用，为 `EarlyStopping` 恢复历史最佳基线。
+            同目录续训时由 `prepare_checkpoint()` 调用，为 `EarlyStopping` 恢复历史最佳基线。
 
         参数：
             num_tabs (int): 标签页数；`1` 匹配 `F1`，`> 1` 匹配 `AP@{num_tabs}`。

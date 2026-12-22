@@ -78,7 +78,7 @@ class Engine:
                 hooks=self._hooks,
                 metadata=self.metadata,
                 use_amp=config.use_amp,
-                train_loader_provider=self._data.get_or_open_eval_train_loader,
+                train_loader_provider=self._data.get_eval_train_loader,
             )
         except Exception:
             # 模型构造或设备迁移失败时立即释放已打开的只读 HDF5 句柄
@@ -105,7 +105,7 @@ class Engine:
         返回：
             EvalMetrics: 最终测试集强类型评估指标值对象（兼容只读字典访问）。
         """
-        resolution = workspace.resolve_checkpoint(
+        resolution = workspace.prepare_checkpoint(
             is_training=self.config.is_training,
             pretrained_model=pretrained_model,
             use_pretrained=use_pretrained,
@@ -197,7 +197,7 @@ class Engine:
             无
 
         返回：
-            EvalMetrics: 由 `util.metrics.get_metrics` 返回的强类型评估指标对象。
+            EvalMetrics: 由 `util.metrics.compute_eval_metrics` 返回的强类型评估指标对象。
         """
         return self._evaluate_val().metrics
 

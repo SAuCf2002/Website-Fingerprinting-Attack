@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from data_provider import DATASET_REGISTRY
-from engine import Engine, EngineConfig, TrainConfig
+from engine import SUPPORTED_OPTIMIZERS, Engine, EngineConfig, TrainConfig
 from model import REGISTERED_MODELS
 from util.cli import format_model_arg_tags, parse_model_args, str2bool
 from util.metrics import EvalMetrics
@@ -81,7 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch_size", type=int, default=128, help="批大小")
     parser.add_argument("--learning_rate", type=float, default=2e-3, help="初始/峰值学习率")
     parser.add_argument("--weight_decay", type=float, default=0.0, help="权重衰减系数")
-    parser.add_argument("--optimizer", type=str, default="Adam", help="优化器类型")
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        default="Adam",
+        choices=SUPPORTED_OPTIMIZERS,
+        help="优化器类型",
+    )
     parser.add_argument("--lradj", type=str, default="constant", choices=("cosine", "constant"), help="学习率调度策略")
     parser.add_argument("--warmup_epoch", type=int, default=0, help="余弦退火前的线性预热轮数")
     parser.add_argument("--skip_warmup", type=str2bool, default=False, help="微调时是否跳过预热")

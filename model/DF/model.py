@@ -143,7 +143,7 @@ class Model(nn.Module):
         """执行 DF 前向传播，将 `(B, 5000, 1)` 方向序列映射为 `(B, num_class)` logits。
 
         使用时机：
-            训练、验证和测试阶段由 `ClassificationExperiment` 调用。
+            训练、验证和测试阶段由统一实验引擎调用。
 
         参数：
             x (torch.Tensor): 输入方向特征张量，形状必须为 `(B, 5000, 1)`。

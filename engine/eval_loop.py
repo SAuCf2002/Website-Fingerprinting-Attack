@@ -10,9 +10,9 @@ import torch.nn as nn
 from torch.amp import autocast
 from torch.utils.data import DataLoader
 
-from data_provider import DatasetMetadata, unpack_batch
+from data_provider import DatasetMetadata, prepare_batch
 from engine.hooks import ModelHooks
-from util.metrics import EvalMetrics, get_metrics
+from util.metrics import EvalMetrics, compute_eval_metrics
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class LoopContext:
     """引擎内部训练与评估循环共享的不可变运行上下文。
 
     使用时机：
-        由 `Engine._build_loop_context` 一次性组装并传入 `run_train_loop` 与 `run_eval_loop`，
+        由 `Engine.__init__` 一次性组装并传入 `run_train_loop` 与 `run_eval_loop`，
         收窄内部循环参数列表，避免在 `Engine` 与循环之间散弹式透传相同依赖。
     """
 
@@ -75,7 +75,7 @@ def run_eval_loop(
 
     with torch.no_grad():
         for batch_data in loader:
-            batch_x, labels, padding_mask = unpack_batch(ctx.device, batch_data)
+            batch_x, labels, padding_mask = prepare_batch(ctx.device, batch_data)
             with amp_context:
                 raw_outputs = ctx.model(batch_x, padding_mask)
                 loss = ctx.hooks.compute_eval_loss(raw_outputs, labels, padding_mask)
@@ -87,10 +87,13 @@ def run_eval_loop(
             all_logits.append(logits.detach().cpu())
             all_labels.append(labels.detach().cpu())
 
-    avg_loss = weighted_loss_sum / total_samples if total_samples > 0 else float("nan")
+    if total_samples == 0:
+        raise RuntimeError("Evaluation DataLoader produced 0 batches.")
+
+    avg_loss = weighted_loss_sum / total_samples
     cat_logits = torch.cat(all_logits, dim=0)
     cat_labels = torch.cat(all_labels, dim=0)
-    metrics = get_metrics(
+    metrics = compute_eval_metrics(
         cat_logits,
         cat_labels,
         avg_loss,

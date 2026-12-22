@@ -33,7 +33,7 @@ class EvalMetrics(Mapping[str, float]):
     """不可变评估指标值对象：封装单/多标签指标字典、核心监控指标与标准文本格式化。
 
     使用时机：
-        由 `get_metrics()` 构建并贯穿 `EvalResult`、`run_train_loop`、`RunSummary` 与
+        由 `compute_eval_metrics()` 构建并贯穿 `EvalResult`、`run_train_loop`、`RunSummary` 与
         `Engine.run()/validate()/test()`。同时实现只读 `Mapping[str, float]` 协议，
         调用方既可通过 `metrics.primary_score` / `metrics.format_lines()` 消费强类型语义，
         也可直接按 `metrics['f1']`、`metrics['total_loss']` 等只读字典方式访问。
@@ -132,7 +132,7 @@ def classification_metrics(predictions, labels, total_loss: float, num_classes: 
     """一次向量化混淆矩阵计算同时返回单标签分类全部核心指标。
 
     使用时机：
-        验证或测试阶段已有离散类别预测结果时直接调用（由 `get_metrics` 在单标签模式下调用）。
+        验证或测试阶段已有离散类别预测结果时直接调用（由 `compute_eval_metrics` 在单标签模式下调用）。
 
     参数：
         predictions (array-like): 模型预测类别索引，长度 N（内部展平为一维）。
@@ -182,7 +182,7 @@ def classification_metrics(predictions, labels, total_loss: float, num_classes: 
     }
 
 
-def metric_p_ap(preds, trues, max_k: int = 5) -> dict[str, float]:
+def topk_precision_ap(preds, trues, max_k: int = 5) -> dict[str, float]:
     """计算多标签排序指标 P@1..P@max_k 和 AP@1..AP@max_k（百分制）。
 
     使用时机：
@@ -201,21 +201,16 @@ def metric_p_ap(preds, trues, max_k: int = 5) -> dict[str, float]:
 
     results: dict[str, float] = {}
     num_samples = preds_np.shape[0]
-    tp = {k: 0 for k in range(1, max_k + 1)}
-
-    # 对每条样本按预测得分取 Top-K 索引，累计命中真实正标签的数量
-    for i in range(num_samples):
-        cur_pred = preds_np[i]
-        cur_true = trues_np[i]
-        for k in range(1, max_k + 1):
-            top_k_indexes = cur_pred.argsort()[-k:]
-            for index in top_k_indexes:
-                if cur_true[index] > 0:
-                    tp[k] += 1
+    # 一次批量 argsort（降序取前 max_k）替代逐样本逐 K 重复排序，并保持与原 argsort()[-k:] 同等并列顺序
+    top_indices = np.argsort(preds_np, axis=1)[:, ::-1][:, :max_k]
+    hits = (np.take_along_axis(trues_np, top_indices, axis=1) > 0).astype(np.int64)
+    tp_cum = np.cumsum(hits, axis=1).sum(axis=0)  # shape (min(max_k, num_classes),)
+    eff_max_k = int(tp_cum.shape[0])
 
     mapk = 0.0
     for k in range(1, max_k + 1):
-        p_at_k = tp[k] / (num_samples * k)
+        tp_k = int(tp_cum[min(k, eff_max_k) - 1]) if eff_max_k > 0 else 0
+        p_at_k = tp_k / (num_samples * k)
         mapk += p_at_k
         results[f"p@{k}"] = round(p_at_k * 100, 2)
         results[f"ap@{k}"] = round((mapk / k) * 100, 2)
@@ -223,7 +218,7 @@ def metric_p_ap(preds, trues, max_k: int = 5) -> dict[str, float]:
     return results
 
 
-def get_metrics(
+def compute_eval_metrics(
     outputs: torch.Tensor,
     labels: torch.Tensor,
     total_loss: float,
@@ -250,7 +245,7 @@ def get_metrics(
 
     if num_tabs > 1:
         max_k = max(5, num_tabs)
-        results = metric_p_ap(outputs, labels, max_k=max_k)
+        results = topk_precision_ap(outputs, labels, max_k=max_k)
         return EvalMetrics(
             num_tabs=num_tabs,
             values={

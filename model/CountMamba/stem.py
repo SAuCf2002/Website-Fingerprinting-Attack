@@ -45,20 +45,23 @@ def get_1d_sincos_pos_embed(
 
 
 def multi_tab_output_length(sequence_length: int) -> int:
-    """计算多标签 `LocalProfiling` 四级 MaxPool1d 后的输出序列长度。
+    """计算多标签 `LocalProfiling` 按 4 等分并经四级 MaxPool1d 后的输出序列长度。
 
     使用时机：
-        当 `num_tabs > 1` 时，由 `CountMamba.Model.__init__` 计算 `pos_embed` 长度。
+        当 `num_tabs > 1` 时，由 `CountMamba.Model.__init__` 传入完整 `seq_len` 计算 `pos_embed` 长度。
 
     参数：
-        sequence_length (int): 原始序列长度按 4 等分后的单段长度（即 `seq_len // 4`）。
+        sequence_length (int): 输入原始序列完整长度 `seq_len`（必须能被 4 整除）。
 
     返回：
-        int: 经 4 次 `MaxPool1d(kernel_size=8, stride=4)` 并重组后的时间步总数。
+        int: 按 4 等分后经 4 次 `MaxPool1d(kernel_size=8, stride=4)` 并重组后的时间步总数。
     """
+    if sequence_length % 4 != 0:
+        raise ValueError(f"sequence_length must be divisible by 4, got {sequence_length}.")
+    segment_length = sequence_length // 4
     for _ in range(4):
-        sequence_length = math.floor((sequence_length - 8) / 4 + 1)
-    return sequence_length * 4
+        segment_length = math.floor((segment_length - 8) / 4 + 1)
+    return segment_length * 4
 
 
 class PatchEmbed(nn.Module):

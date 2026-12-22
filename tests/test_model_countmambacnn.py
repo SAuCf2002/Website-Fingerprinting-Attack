@@ -166,7 +166,7 @@ def test_countmambacnn_causal_attention_prefix_and_step() -> None:
             channel = attention.crosschannelattention_cnn
             avg = F.relu(x[..., : t + 1].mean(-1))
             maximum = F.relu(x[..., : t + 1].max(-1).values)
-            torch.testing.assert_close(channel(x)[..., t], channel.describe(avg, maximum))
+            torch.testing.assert_close(channel(x)[..., t], channel.compute_channel_weights(avg, maximum))
     assert isinstance(state[0], PrefixAttentionState)
     assert state[0].sum.shape == (1, 256)
 
@@ -414,3 +414,22 @@ def test_countmambacnn_training_resume_and_label_smoothing_forwarding(tmp_path: 
     resumed_loss.backward()
     opt.step()
     assert not torch.equal(before, resumed.head.fc.weight)
+
+
+def test_countmambacnn_stream_forward_requires_causal_pools_and_matches_step() -> None:
+    """验证 CountMambaCNN.stream_forward 仅在 1,1 严格因果模式下允许进入且与 step 增量结果一致。"""
+    global_model = _make_model(seq_len=65, wtcm_num_rows=18, count_attention_pools="16,4").eval()
+    x = torch.randn(2, 24, 18)
+    mask = torch.ones(2, 24, dtype=torch.bool)
+    with pytest.raises(RuntimeError, match="1,1"):
+        global_model.stream_forward(x, mask)
+
+    causal_model = _make_model(seq_len=65, wtcm_num_rows=18, count_attention_pools="1,1").eval()
+    logits_a, confs_a, pos_a = causal_model.stream_forward(x, mask)
+    causal_model.reset_step_cache()
+    logits_b, confs_b, pos_b = causal_model.step(x, mask)
+    assert pos_a == pos_b == [8, 24]
+    for la, lb in zip(logits_a, logits_b):
+        assert torch.equal(la, lb)
+    for ca, cb in zip(confs_a, confs_b):
+        assert torch.equal(ca, cb)
