@@ -17,3 +17,12 @@
 - Connect with Windows built-in OpenSSH (`ssh`) using the preconfigured local host aliases and SSH public-key authentication. Proceed directly without asking the user to generate keys, configure SSH login, or provide passwords.
 - Within the scope of an authorized task, connect and execute necessary commands directly without re-confirming each individual SSH connection.
 - The remote login user is `root`; remote commands run with administrator privileges by default.
+
+## Verification & Sync Notes
+
+- **Local Windows**: source editing and Git only (local Miniconda does not have `torch`/`pytest` installed). Prefer `git fetch origin` + `git merge --ff-only origin/main` over `git pull` on Windows to avoid credential-helper hangs.
+- **Remote CPU test command** (does not disturb active GPU workloads):
+  ```bash
+  cd ~/autodl-tmp/Website-Fingerprinting-Attack && CUDA_VISIBLE_DEVICES="" /root/autodl-tmp/package/mymamba/bin/python -m pytest -q
+  ```
+- **Stale file cleanup**: When renaming or deleting local directories/files before syncing via `scp`, remove the corresponding obsolete paths on the remote directory first so old modules cannot shadow refactored ones.
