@@ -172,8 +172,8 @@ class PrefixOneChannelAttention(ChannelAttention):
         当 `count_attention_pools=(1, 1)` 时由 `PrefixOneCrossChannelAttention` 持有。
     """
 
-    def describe(self, average: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
-        """基于前缀均值与最大值计算通道权重描述符。"""
+    def compute_channel_weights(self, average: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
+        """基于前缀均值与最大值计算门控通道注意力权重。"""
         avg = F.relu(average).to(self.norm.weight.dtype)
         max_v = F.relu(maximum).to(self.norm.weight.dtype)
         return torch.sigmoid(
@@ -191,7 +191,7 @@ class PrefixOneChannelAttention(ChannelAttention):
         first = torch.where(values.detach() > previous, indices, 0).cummax(-1).values
         maximum = values.gather(-1, first)
         batch, channels, length = x.shape
-        descriptor = self.describe(
+        descriptor = self.compute_channel_weights(
             average.transpose(1, 2).reshape(-1, channels),
             maximum.transpose(1, 2).reshape(-1, channels),
         )
@@ -227,7 +227,7 @@ class PrefixOneChannelAttention(ChannelAttention):
                 maximum=torch.maximum(state.maximum, values),
                 count=state.count + 1,
             )
-        desc = self.describe(next_state.sum / next_state.count, next_state.maximum).to(x.dtype)
+        desc = self.compute_channel_weights(next_state.sum / next_state.count, next_state.maximum).to(x.dtype)
         return desc, next_state
 
 

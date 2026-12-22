@@ -51,7 +51,7 @@ DATASET_REGISTRY: dict[str, type[FeatureDatasetProtocol]] = {
 }
 
 
-def unpack_batch(
+def prepare_batch(
     device: torch.device,
     batch_data: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

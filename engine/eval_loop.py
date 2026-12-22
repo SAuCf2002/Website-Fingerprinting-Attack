@@ -10,7 +10,7 @@ import torch.nn as nn
 from torch.amp import autocast
 from torch.utils.data import DataLoader
 
-from data_provider import DatasetMetadata, unpack_batch
+from data_provider import DatasetMetadata, prepare_batch
 from engine.hooks import ModelHooks
 from util.metrics import EvalMetrics, get_metrics
 
@@ -75,7 +75,7 @@ def run_eval_loop(
 
     with torch.no_grad():
         for batch_data in loader:
-            batch_x, labels, padding_mask = unpack_batch(ctx.device, batch_data)
+            batch_x, labels, padding_mask = prepare_batch(ctx.device, batch_data)
             with amp_context:
                 raw_outputs = ctx.model(batch_x, padding_mask)
                 loss = ctx.hooks.compute_eval_loss(raw_outputs, labels, padding_mask)

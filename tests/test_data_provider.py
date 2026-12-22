@@ -14,7 +14,7 @@ from data_provider import (
     DatasetMetadata,
     FeatureDataBundle,
     FeatureDataset,
-    unpack_batch,
+    prepare_batch,
 )
 
 
@@ -88,8 +88,8 @@ def test_h5_multitab_metadata_and_default_full_mask(tmp_path: Path) -> None:
         assert mask.all()
 
 
-def test_feature_data_bundle_training_mode_and_unpack_batch(tmp_path: Path) -> None:
-    """验证训练模式 FeatureDataBundle 仅对 TRAIN 丢弃尾批、仅对 VALID 截断 max_samples，并支持 unpack_batch。"""
+def test_feature_data_bundle_training_mode_and_prepare_batch(tmp_path: Path) -> None:
+    """验证训练模式 FeatureDataBundle 仅对 TRAIN 丢弃尾批、仅对 VALID 截断 max_samples，并支持 prepare_batch。"""
     X = np.zeros((5, 8, 1), dtype=np.float32)
     y = np.array([0, 1, 0, 1, 0], dtype=np.int64)
     last_indexs = np.full(5, 7, dtype=np.int64)
@@ -115,7 +115,7 @@ def test_feature_data_bundle_training_mode_and_unpack_batch(tmp_path: Path) -> N
         assert sum(batch[0].shape[0] for batch in bundle.test_loader) == 5
 
         first_batch = next(iter(bundle.test_loader))
-        bx, by, bmask = unpack_batch(torch.device("cpu"), first_batch)
+        bx, by, bmask = prepare_batch(torch.device("cpu"), first_batch)
         assert bx.shape == (2, 8, 1)
         assert by.shape == (2,)
         assert bmask.shape == (2, 8)
@@ -261,7 +261,7 @@ def test_nd_layout_adapters_metadata_mask_eval_train_loader_and_build_model_inje
         eval_train_loader = bundle.get_or_open_eval_train_loader()
         batches = list(eval_train_loader)
         assert sum(batch[0].shape[0] for batch in batches) == 5
-        bx, _by, bmask = unpack_batch(torch.device("cpu"), batches[0])
+        bx, _by, bmask = prepare_batch(torch.device("cpu"), batches[0])
         assert tuple(bx.shape) == (2, *sample_shape)
         assert bmask.shape == (2, expected_seq_len)
         assert bmask[0].sum().item() == 1

@@ -2,7 +2,7 @@
 
 提供显式数据集元数据（DatasetMetadata）、只读特征数据集（FeatureDataset）、
 多划分生命周期管理深模块（FeatureDataBundle）、数据集注册表（DATASET_REGISTRY）
-与批次设备搬运辅助（unpack_batch）。
+与批次设备搬运辅助（prepare_batch）。
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from data_provider.bundle import (
     DATASET_REGISTRY,
     FeatureDataBundle,
     FeatureDatasetProtocol,
-    unpack_batch,
+    prepare_batch,
 )
 from data_provider.dataset import (
     HOLMES_TAF_LAYOUT,
@@ -31,5 +31,5 @@ __all__ = [
     "HolmesTAFDataset",
     "MTAF_LAYOUT",
     "TensorLayout",
-    "unpack_batch",
+    "prepare_batch",
 ]

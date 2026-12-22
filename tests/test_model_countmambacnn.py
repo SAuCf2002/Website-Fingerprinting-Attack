@@ -166,7 +166,7 @@ def test_countmambacnn_causal_attention_prefix_and_step() -> None:
             channel = attention.crosschannelattention_cnn
             avg = F.relu(x[..., : t + 1].mean(-1))
             maximum = F.relu(x[..., : t + 1].max(-1).values)
-            torch.testing.assert_close(channel(x)[..., t], channel.describe(avg, maximum))
+            torch.testing.assert_close(channel(x)[..., t], channel.compute_channel_weights(avg, maximum))
     assert isinstance(state[0], PrefixAttentionState)
     assert state[0].sum.shape == (1, 256)
 

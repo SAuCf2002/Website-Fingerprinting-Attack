@@ -123,7 +123,7 @@ class Model(nn.Module):
                 raise ValueError(
                     f"multi-label CountMamba requires seq_len divisible by 4, got {seq_len}."
                 )
-            num_patches = multi_tab_output_length(seq_len // 4)
+            num_patches = multi_tab_output_length(seq_len)
             if num_patches <= 0:
                 raise ValueError(
                     f"multi-label seq_len ({seq_len}) is too short for LocalProfiling."

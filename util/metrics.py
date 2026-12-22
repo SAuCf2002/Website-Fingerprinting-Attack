@@ -182,7 +182,7 @@ def classification_metrics(predictions, labels, total_loss: float, num_classes: 
     }
 
 
-def metric_p_ap(preds, trues, max_k: int = 5) -> dict[str, float]:
+def topk_precision_ap(preds, trues, max_k: int = 5) -> dict[str, float]:
     """计算多标签排序指标 P@1..P@max_k 和 AP@1..AP@max_k（百分制）。
 
     使用时机：
@@ -245,7 +245,7 @@ def get_metrics(
 
     if num_tabs > 1:
         max_k = max(5, num_tabs)
-        results = metric_p_ap(outputs, labels, max_k=max_k)
+        results = topk_precision_ap(outputs, labels, max_k=max_k)
         return EvalMetrics(
             num_tabs=num_tabs,
             values={
