@@ -18,6 +18,7 @@ from engine.config import TrainConfig
 from engine.eval_loop import EvalResult
 from engine.hooks import ModelHooks
 from engine.optimizer import get_optimizer
+from engine.prefix_supervision import sample_batch_prefixes
 from engine.scheduler import EarlyStopping, LearningRateScheduler
 from util.checkpoint import load_checkpoint_state_dict
 from util.metrics import primary_metric_name
@@ -129,6 +130,13 @@ def run_train_loop(
 
         for step_idx, batch_data in enumerate(train_loader):
             batch_x, labels, padding_mask = unpack_batch(device, batch_data)
+            if train_config.prefix_sampling:
+                # 仅在训练期显式启用在线前缀采样；验证/测试与默认单位置模型不受影响
+                batch_x, padding_mask = sample_batch_prefixes(
+                    batch_x,
+                    padding_mask,
+                    min_prefix_len=train_config.min_prefix_len,
+                )
             with amp_context:
                 outputs = model(batch_x, padding_mask)
                 loss = hooks.compute_train_loss(outputs, labels, padding_mask)

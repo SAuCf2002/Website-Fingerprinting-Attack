@@ -62,6 +62,8 @@ def _make_train_config(**overrides) -> TrainConfig:
         grad_clip_norm=1.0,
         shuffle_val=False,
         max_samples=None,
+        prefix_sampling=False,
+        min_prefix_len=1,
     )
     params.update(overrides)
     return TrainConfig(**params)

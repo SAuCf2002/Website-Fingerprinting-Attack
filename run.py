@@ -97,6 +97,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip_norm", type=float, default=1.0, help="梯度 L2 裁剪上限")
     parser.add_argument("--use_amp", type=str2bool, default=False, help="是否在 CUDA 上启用自动混合精度训练")
+    parser.add_argument(
+        "--prefix_sampling",
+        type=str2bool,
+        default=False,
+        help="训练期是否启用样本级在线前缀采样（默认 False，不影响标准单位置模型）",
+    )
+    parser.add_argument(
+        "--min_prefix_len",
+        type=int,
+        default=1,
+        help="在线前缀采样最小有效长度下限（仅在 --prefix_sampling True 时生效）",
+    )
 
     # DataLoader 与评估选项
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader 子进程数")
@@ -142,6 +154,8 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
             grad_clip_norm=args.grad_clip_norm,
             shuffle_val=args.shuffle_val,
             max_samples=args.max_samples,
+            prefix_sampling=args.prefix_sampling,
+            min_prefix_len=args.min_prefix_len,
         )
         if args.is_training
         else None
