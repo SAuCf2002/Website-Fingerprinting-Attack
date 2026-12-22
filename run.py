@@ -109,6 +109,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="在线前缀采样最小有效长度下限（仅在 --prefix_sampling True 时生效）",
     )
+    parser.add_argument(
+        "--prefix_mask_mode",
+        type=str,
+        default="padding",
+        choices=("padding", "valid"),
+        help="3D 前缀监督有效掩码模式：padding（默认，通用下采样 padding_mask）或 valid（调用模型 output_valid_mask）；因果模型自动固定为 valid",
+    )
 
     # DataLoader 与评估选项
     parser.add_argument("--num_workers", type=int, default=0, help="DataLoader 子进程数")
@@ -116,7 +123,63 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_samples", type=float, default=None, help="验证集最大样本数或比例")
     parser.add_argument("--dump_probs_path", type=str, default=None, help="测试集概率与标签导出 .npz 路径")
 
+    # 模型专属结构开关（仅 CountMambaCNN 使用，透传至 EngineConfig.model_kwargs）
+    parser.add_argument(
+        "--count_pre_ln",
+        type=str2bool,
+        default=False,
+        help="CountMambaCNN 是否在 Mamba3 输入前启用 Pre-LayerNorm（True=133 keys，False=125 keys）",
+    )
+    parser.add_argument(
+        "--count_attention_pools",
+        type=str,
+        default="16,4",
+        choices=("16,4", "1,1"),
+        help="CountMambaCNN 两阶段跨通道注意力池化 bins（16,4 全局 / 1,1 严格因果流式）",
+    )
+
     return parser
+
+
+def _collect_model_kwargs(args: argparse.Namespace) -> dict[str, object]:
+    """提取需要透传给 `EngineConfig.model_kwargs` 的模型专属结构开关。
+
+    使用时机：
+        内部辅助函数，由 `_build_engine_config` 调用。当目标模型为 `CountMambaCNN` 或用户显式
+        传入非默认值时写入字典（若误传给不支持的模型，将在 `build_model` 快速报 `ValueError`）。
+
+    参数：
+        args (argparse.Namespace): `build_parser().parse_args(...)` 的输出。
+
+    返回：
+        dict[str, object]: 需透传的模型构造关键字参数字典。
+    """
+    kwargs: dict[str, object] = {}
+    if args.model == "CountMambaCNN" or args.count_pre_ln:
+        kwargs["count_pre_ln"] = args.count_pre_ln
+    if args.model == "CountMambaCNN" or args.count_attention_pools != "16,4":
+        kwargs["count_attention_pools"] = args.count_attention_pools
+    return kwargs
+
+
+def _collect_extra_tags(args: argparse.Namespace) -> tuple[str, ...]:
+    """根据非默认模型结构开关生成 `RunWorkspace` 目录区分标签，防止不同变体互相覆盖权重。
+
+    使用时机：
+        内部辅助函数，由 `main()` 构造 `RunWorkspace.from_params(..., extra_tags=...)` 时调用。
+
+    参数：
+        args (argparse.Namespace): `build_parser().parse_args(...)` 的输出。
+
+    返回：
+        tuple[str, ...]: 追加到实验目录名的非默认标签元组（全默认时返回空元组）。
+    """
+    tags: list[str] = []
+    if args.count_pre_ln:
+        tags.append("preln")
+    if args.count_attention_pools != "16,4":
+        tags.append(f"attn{args.count_attention_pools.replace(',', '-')}")
+    return tuple(tags)
 
 
 def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> EngineConfig:
@@ -156,6 +219,7 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
             max_samples=args.max_samples,
             prefix_sampling=args.prefix_sampling,
             min_prefix_len=args.min_prefix_len,
+            prefix_mask_mode=args.prefix_mask_mode,
         )
         if args.is_training
         else None
@@ -170,6 +234,7 @@ def _build_engine_config(args: argparse.Namespace, paths: ProjectPaths) -> Engin
         use_amp=args.use_amp,
         dump_probs_path=dump_probs_path,
         train=train_config,
+        model_kwargs=_collect_model_kwargs(args),
     )
 
 
@@ -212,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
             itr=args.itr,
             itr_idx=itr_idx,
             label_smoothing=args.label_smoothing,
+            extra_tags=_collect_extra_tags(args),
         )
 
         with workspace.capture_logs(enabled=args.redirect_output_to_checkpoint):

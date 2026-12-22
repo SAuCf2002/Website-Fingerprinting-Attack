@@ -7,7 +7,7 @@ Judgement-call standards enforced during implementation and `code-review` (Stand
 - **Narrow explicit interfaces**: Pass explicit parameters or frozen dataclasses (`EngineConfig`, `DatasetMetadata`, `ModelLaunchSpec`) instead of `args: Any`.
 - **Single source of truth for defaults**: CLI defaults live in `run.py`. Internal dataclasses, engine modules, and data loaders omit duplicated defaults so missing arguments fail fast with `TypeError`.
 - **Deep modules behind one seam**: Organize multi-file packages (`engine/`, `data_provider/`, `run_configs/`) behind a small `__init__.py` seam. Avoid shallow pass-through modules that fail the deletion test.
-- **Self-contained models (ADR-0001)**: Each `model/<ModelName>/` exports `Model`, imports zero cross-model layers, and uses lazy registration in `model/__init__.py` so optional CUDA/Mamba dependencies stay isolated.
+- **Self-contained models (ADR-0001)**: Each `model/<ModelName>/` exports `Model`, imports zero cross-model layers, never reverse-imports `engine/` (training loss and K50 prefix supervision are adapted unidirectionally by `engine.hooks.ModelHooks`), and uses lazy registration in `model/__init__.py` so optional CUDA/Mamba dependencies stay isolated. Simple models (e.g. `DF`) may stay in a single `model.py`; when a model warrants splitting into sibling modules, use flat canonical names without a `layers/` subfolder: `model.py` (macro composition), `stem.py` (input embedding/initial downsampling), `backbone.py` (primary sequence/backbone block), `head.py` (fusion/pooling/classifier head), plus optional substantial branches (e.g. `cnn.py`, `attention.py`).
 - **Readable naming + key-only remapping (ADR-0003)**: Name new model attributes clearly for readability; preserve tensor shapes and numerical semantics, and adapt legacy checkpoint keys via `scripts/remap_checkpoints.py` rather than preserving confusing legacy attribute names.
 
 ## Runtime & Data Contracts
@@ -19,5 +19,5 @@ Judgement-call standards enforced during implementation and `code-review` (Stand
 
 ## Documentation & Comments
 
-- **Chinese docstrings & inline comments**: Every new or refactored module and function must have a Chinese docstring covering **when to use it**, **every input parameter**, and **its return value / side effects**, plus concise Chinese inline comments on key or non-obvious logic.
+- **Chinese docstrings & inline comments**: Every new or refactored module, public class/method, and non-trivial function must have a Chinese docstring covering **when to use it**, **every input parameter**, and **its return value / side effects**; short private helpers (`_helper`) may use a concise one-line Chinese docstring stating their purpose. Add concise Chinese inline comments on key or non-obvious logic.
 - **Domain terminology**: Use canonical terms from `GLOSSARY.md` (`Raw Trace`, `Defended Trace`, `Traffic Defense`, `Model Feature Dataset`, `Offline Augmentation`, `CountMambaCNN`, `ATOM18`, `Exact Raw-Time Prefix Protocol`, `Key-Only Checkpoint Remapping`).

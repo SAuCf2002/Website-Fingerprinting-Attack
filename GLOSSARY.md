@@ -49,3 +49,7 @@ _Avoid_: Weight conversion, fine-tuning adaptation
 **Run Workspace**:
 The isolated artifact location for a single training or evaluation iteration, holding its process log, best checkpoint, and evaluation reports.
 _Avoid_: Setting dir, checkpoint dir, output dir
+
+**Streaming State**:
+The bounded, caller-owned causal cache carried across incremental inference steps of a strictly causal **CountMambaCNN** sequence without recomputing historical inputs.
+_Avoid_: Step dict, stream cache, hidden buffer

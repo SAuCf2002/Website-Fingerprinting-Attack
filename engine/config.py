@@ -1,9 +1,11 @@
 """引擎不可变配置（`EngineConfig` / `TrainConfig`）与惰性模型构造器。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import inspect
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import torch.nn as nn
@@ -37,6 +39,7 @@ class TrainConfig:
     max_samples: int | float | None
     prefix_sampling: bool
     min_prefix_len: int
+    prefix_mask_mode: str
 
     def __post_init__(self) -> None:
         if self.gradient_accumulation_steps < 1:
@@ -45,6 +48,10 @@ class TrainConfig:
             )
         if self.min_prefix_len < 1:
             raise ValueError(f"min_prefix_len must be >= 1, got {self.min_prefix_len}.")
+        if self.prefix_mask_mode not in ("padding", "valid"):
+            raise ValueError(
+                f"prefix_mask_mode must be 'padding' or 'valid', got {self.prefix_mask_mode!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -66,6 +73,11 @@ class EngineConfig:
     use_amp: bool
     dump_probs_path: Path | None = None
     train: TrainConfig | None = None
+    model_kwargs: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        """将 `model_kwargs` 冻结为只读 `MappingProxyType`，保证配置完全不可变。"""
+        object.__setattr__(self, "model_kwargs", MappingProxyType(dict(self.model_kwargs)))
 
     @property
     def is_training(self) -> bool:
@@ -73,15 +85,22 @@ class EngineConfig:
         return self.train is not None
 
 
-def build_model(model_name: str, metadata: DatasetMetadata) -> nn.Module:
-    """按注册名称惰性加载模型类，并从 `DatasetMetadata` 绑定其声明的显式构造参数。
+def build_model(
+    model_name: str,
+    metadata: DatasetMetadata,
+    *,
+    model_kwargs: Mapping[str, Any] | None = None,
+) -> nn.Module:
+    """按注册名称惰性加载模型类，绑定 `DatasetMetadata` 并校验透传的模型专属开关。
 
     使用时机：
         `Engine` 读取只读数据集元数据后实例化网络时调用（内部辅助函数）。
 
     参数：
-        model_name (str): 模型注册表中的标准模型名称（如 `'DF'`）。
+        model_name (str): 模型注册表中的标准模型名称（如 `'DF'`、`'CountMambaCNN'`）。
         metadata (DatasetMetadata): 只读数据集显式暴露的类别数、序列长度、通道数等元数据。
+        model_kwargs (Mapping[str, Any] | None): 可选模型专属构造参数（如 `count_pre_ln`、
+            `count_attention_pools`）；若包含目标模型 `__init__` 不接受的键，立即抛出 `ValueError`。
 
     返回：
         nn.Module: 实例化并转为 `float32` 的模型对象。
@@ -93,11 +112,21 @@ def build_model(model_name: str, metadata: DatasetMetadata) -> nn.Module:
         "num_tabs": metadata.num_tabs,
         "num_channels": metadata.num_channels,
     }
-    # 仅传入目标模型 __init__ 显式声明的参数，避免不同模型构造签名耦合
+    # 仅传入目标模型 __init__ 显式声明的元数据参数，避免不同模型构造签名耦合
     signature = inspect.signature(model_cls.__init__)
-    accepted = {
+    accepted: dict[str, Any] = {
         name: value
         for name, value in available_kwargs.items()
         if name in signature.parameters
     }
+
+    if model_kwargs:
+        unsupported = sorted(key for key in model_kwargs if key not in signature.parameters)
+        if unsupported:
+            raise ValueError(
+                f"Model {model_name!r} does not accept model_kwargs {unsupported}; "
+                f"supported parameters: {sorted(p for p in signature.parameters if p != 'self')}."
+            )
+        accepted.update(model_kwargs)
+
     return model_cls(**accepted).float()

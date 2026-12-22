@@ -13,6 +13,8 @@ import torch.nn as nn
 # 模型名 -> 自包含模型子包路径映射（后续工单按需追加新迁入模型）
 _MODEL_MODULES: dict[str, str] = {
     "DF": "model.DF",
+    "CountMamba": "model.CountMamba",
+    "CountMambaCNN": "model.CountMambaCNN",
 }
 
 REGISTERED_MODELS: tuple[str, ...] = tuple(_MODEL_MODULES.keys())

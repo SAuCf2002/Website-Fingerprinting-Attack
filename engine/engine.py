@@ -60,13 +60,18 @@ class Engine:
             model = (
                 model_factory(self.metadata)
                 if model_factory is not None
-                else build_model(config.model, self.metadata)
+                else build_model(
+                    config.model,
+                    self.metadata,
+                    model_kwargs=config.model_kwargs,
+                )
             )
             self.model: nn.Module = model.to(self.device)
             self._hooks = ModelHooks(
                 self.model,
                 num_tabs=self.metadata.num_tabs,
                 label_smoothing=0.0 if train_cfg is None else train_cfg.label_smoothing,
+                prefix_mask_mode="padding" if train_cfg is None else train_cfg.prefix_mask_mode,
             )
             self._loop_ctx = LoopContext(
                 model=self.model,
