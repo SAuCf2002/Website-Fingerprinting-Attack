@@ -8,17 +8,9 @@ import pytest
 import torch
 import torch.nn as nn
 
+from conftest import make_paths as _make_paths
 from util.metrics import EvalMetrics
-from util.paths import ProjectPaths
 from util.workspace import RunSummary, RunWorkspace
-
-
-def _make_paths(tmp_path: Path) -> ProjectPaths:
-    return ProjectPaths(
-        data_root=tmp_path / "data",
-        checkpoint_root=tmp_path / "checkpoints",
-        output_root=tmp_path / "results",
-    )
 
 
 def test_workspace_from_params_formats_generic_and_optional_tags(tmp_path: Path) -> None:

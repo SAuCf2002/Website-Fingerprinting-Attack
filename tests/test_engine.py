@@ -3,102 +3,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 
-from data_provider.dataset import DatasetMetadata
-from engine import Engine, EngineConfig, TrainConfig
+from conftest import (
+    create_synthetic_dataset as _create_synthetic_df_dataset,
+    make_engine_config as _make_test_config,
+    make_paths as _make_paths,
+    make_train_config as _make_train_config,
+)
+from data_provider import DatasetMetadata
+from engine import Engine, EngineConfig
 from util.checkpoint import load_checkpoint_state_dict
 from util.metrics import EvalMetrics
-from util.paths import ProjectPaths
 from util.workspace import RunWorkspace
-
-
-def _create_synthetic_df_dataset(
-    dataset_dir: Path,
-    *,
-    splits: tuple[str, ...] = ("TRAIN", "VALID", "TEST"),
-    num_samples: int = 6,
-    seq_len: int = 5000,
-    num_class: int = 3,
-    num_tabs: int = 1,
-) -> None:
-    """在临时目录中写入极小合成单标签或多标签 Model Feature Dataset。"""
-    rng = np.random.default_rng(7)
-    dataset_dir.mkdir(parents=True, exist_ok=True)
-    for split in splits:
-        X = rng.choice([-1.0, 1.0], size=(num_samples, seq_len, 1)).astype(np.float32)
-        if num_tabs > 1:
-            y = np.zeros((num_samples, num_class), dtype=np.int64)
-            for idx in range(num_samples):
-                for tab in range(num_tabs):
-                    y[idx, (idx + tab) % num_class] = 1
-        else:
-            y = np.arange(num_samples, dtype=np.int64) % num_class
-        last_indexs = np.full(num_samples, seq_len - 1, dtype=np.int64)
-        with h5py.File(dataset_dir / f"{split}.h5", "w") as handle:
-            handle.create_dataset("X", data=X)
-            handle.create_dataset("y", data=y)
-            handle.create_dataset("last_indexs", data=last_indexs)
-
-
-def _make_train_config(**overrides) -> TrainConfig:
-    """在测试中显式组装完整 TrainConfig，按需覆盖关注的训练超参。"""
-    params = dict(
-        train_epochs=1,
-        learning_rate=1e-3,
-        weight_decay=0.0,
-        optimizer="Adam",
-        lradj="constant",
-        warmup_epoch=0,
-        skip_warmup=False,
-        patience=2,
-        early_stop_mode="strict",
-        label_smoothing=0.0,
-        gradient_accumulation_steps=1,
-        grad_clip_norm=1.0,
-        shuffle_val=False,
-        max_samples=None,
-        prefix_sampling=False,
-        min_prefix_len=1,
-    )
-    params.update(overrides)
-    return TrainConfig(**params)
-
-
-def _make_test_config(
-    dataset_root: Path,
-    *,
-    is_training: bool = True,
-    train_overrides: dict | None = None,
-    **overrides,
-) -> EngineConfig:
-    """在测试中显式组装 EngineConfig（纯评估时 train=None，仅需 7 个必填字段）。"""
-    train_cfg = _make_train_config(**(train_overrides or {})) if is_training else None
-    params = dict(
-        model="DF",
-        dataset_root=dataset_root,
-        data_type="MTAF",
-        device="cpu",
-        batch_size=2,
-        num_workers=0,
-        use_amp=False,
-        dump_probs_path=None,
-        train=train_cfg,
-    )
-    params.update(overrides)
-    return EngineConfig(**params)
-
-
-def _make_paths(tmp_path: Path) -> ProjectPaths:
-    return ProjectPaths(
-        data_root=tmp_path / "data",
-        checkpoint_root=tmp_path / "checkpoints",
-        output_root=tmp_path / "results",
-    )
 
 
 class _TinyLinearModel(nn.Module):

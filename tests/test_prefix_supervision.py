@@ -3,96 +3,25 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
-import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 
-from data_provider.dataset import DatasetMetadata
+from conftest import (
+    create_synthetic_dataset,
+    make_engine_config,
+    make_paths as _make_paths,
+    make_train_config as _make_train_config,
+)
+from data_provider import DatasetMetadata
 from engine import (
     Engine,
-    EngineConfig,
-    TrainConfig,
     compute_masked_prefix_loss,
     downsample_padding_mask,
 )
 from engine.prefix_supervision import sample_batch_prefixes
 import run as cli_run
-from util.paths import ProjectPaths
 from util.workspace import RunWorkspace
-
-
-def _create_prefix_dataset(
-    dataset_dir: Path,
-    *,
-    num_samples: int = 6,
-    seq_len: int = 24,
-    num_channels: int = 2,
-    num_class: int = 3,
-    last_indexs: list[int] | None = None,
-) -> None:
-    """在临时目录中写入含可变有效长度的合成 HDF5 Model Feature Dataset。"""
-    dataset_dir.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(123)
-    for split in ("TRAIN", "VALID", "TEST"):
-        X = rng.normal(size=(num_samples, seq_len, num_channels)).astype(np.float32)
-        y = np.arange(num_samples, dtype=np.int64) % num_class
-        if last_indexs is None:
-            ends = np.full(num_samples, seq_len - 1, dtype=np.int64)
-        else:
-            ends = np.asarray(last_indexs, dtype=np.int64)
-        with h5py.File(dataset_dir / f"{split}.h5", "w") as handle:
-            handle.create_dataset("X", data=X)
-            handle.create_dataset("y", data=y)
-            handle.create_dataset("last_indexs", data=ends)
-
-
-def _make_train_config(**overrides) -> TrainConfig:
-    """在测试中显式组装完整 `TrainConfig`，按需覆盖待测训练超参。
-
-    参数：
-        **overrides: 需要覆盖的 `TrainConfig` 字段键值。
-
-    返回：
-        TrainConfig: 不可变训练配置实例。
-    """
-    params = dict(
-        train_epochs=1,
-        learning_rate=1e-2,
-        weight_decay=0.0,
-        optimizer="Adam",
-        lradj="constant",
-        warmup_epoch=0,
-        skip_warmup=False,
-        patience=2,
-        early_stop_mode="strict",
-        label_smoothing=0.0,
-        gradient_accumulation_steps=1,
-        grad_clip_norm=1.0,
-        shuffle_val=False,
-        max_samples=None,
-        prefix_sampling=False,
-        min_prefix_len=1,
-    )
-    params.update(overrides)
-    return TrainConfig(**params)
-
-
-def _make_paths(tmp_path: Path) -> ProjectPaths:
-    """在临时目录下构造隔离的 `ProjectPaths` 三级根目录。
-
-    参数：
-        tmp_path (Path): pytest 提供的临时目录。
-
-    返回：
-        ProjectPaths: 指向临时子目录的路径配置对象。
-    """
-    return ProjectPaths(
-        data_root=tmp_path / "data",
-        checkpoint_root=tmp_path / "checkpoints",
-        output_root=tmp_path / "results",
-    )
 
 
 def test_downsample_padding_mask_divisible_nondivisible_and_guards() -> None:
@@ -253,13 +182,15 @@ def test_sample_batch_prefixes_contract_and_immutability() -> None:
 def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_path: Path) -> None:
     """验证合成 3D（feature_mask 与 padding_mask 下采样两类适配器）及 2D 在线前缀采样端到端契约。"""
     dataset_dir = tmp_path / "data" / "prefix_synth"
-    _create_prefix_dataset(
+    create_synthetic_dataset(
         dataset_dir,
         num_samples=6,
         seq_len=24,
         num_channels=2,
         num_class=3,
         last_indexs=[23, 15, 9, 4, 20, 12],
+        seed=123,
+        distribution="normal",
     )
     paths = _make_paths(tmp_path)
 
@@ -295,15 +226,10 @@ def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_
                 num_samples=50,
             )
 
-    cfg_3d = EngineConfig(
+    cfg_3d = make_engine_config(
+        dataset_dir,
         model="Dummy3D",
-        dataset_root=dataset_dir,
-        data_type="MTAF",
-        device="cpu",
-        batch_size=2,
-        num_workers=0,
-        use_amp=False,
-        train=_make_train_config(),
+        train_overrides={"learning_rate": 1e-2},
     )
     with Engine(cfg_3d, model_factory=DummyFeatureMask3DModel) as engine:
         before = engine.model.proj.weight.detach().clone()
@@ -361,15 +287,10 @@ def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_
             return self.proj(x.reshape(x.shape[0], -1))
 
     # 1) 默认关闭：训练期严格保留原始有效长度，不被修改
-    cfg_default = EngineConfig(
+    cfg_default = make_engine_config(
+        dataset_dir,
         model="Dummy2D",
-        dataset_root=dataset_dir,
-        data_type="MTAF",
-        device="cpu",
-        batch_size=2,
-        num_workers=0,
-        use_amp=False,
-        train=_make_train_config(prefix_sampling=False),
+        train_overrides={"learning_rate": 1e-2, "prefix_sampling": False},
     )
     with Engine(cfg_default, model_factory=Dummy2DObserverModel) as engine:
         engine.run(RunWorkspace.for_setting(paths, "dummy_2d_default"))
@@ -381,15 +302,10 @@ def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_
     seen_train_lengths.clear()
     seen_eval_lengths.clear()
     torch.manual_seed(0)
-    cfg_prefix = EngineConfig(
+    cfg_prefix = make_engine_config(
+        dataset_dir,
         model="Dummy2D",
-        dataset_root=dataset_dir,
-        data_type="MTAF",
-        device="cpu",
-        batch_size=2,
-        num_workers=0,
-        use_amp=False,
-        train=_make_train_config(prefix_sampling=True, min_prefix_len=2),
+        train_overrides={"learning_rate": 1e-2, "prefix_sampling": True, "min_prefix_len": 2},
     )
     with Engine(cfg_prefix, model_factory=Dummy2DObserverModel) as engine:
         engine.run(RunWorkspace.for_setting(paths, "dummy_2d_prefix_sampling"))
