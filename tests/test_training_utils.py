@@ -176,3 +176,25 @@ def test_runtime_set_seed_and_resolve_device() -> None:
     if not torch.cuda.is_available():
         with pytest.raises(RuntimeError, match="CUDA"):
             resolve_device("cuda", configure_cuda=True)
+
+
+def test_build_param_groups_honors_model_no_weight_decay_method() -> None:
+    """验证 build_param_groups 遵守模型声明的 no_weight_decay()（如 3D cls_token 免衰减）。"""
+    from engine.optimizer import build_param_groups
+
+    class TokenModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, 8))
+            self.linear = nn.Linear(8, 4)
+
+        def no_weight_decay(self) -> set[str]:
+            return {"cls_token"}
+
+    model = TokenModel()
+    groups = {g["name"]: g for g in build_param_groups(model, weight_decay=0.05)}
+    no_decay_ids = {id(p) for p in groups["no_decay"]["params"]}
+    decay_ids = {id(p) for p in groups["decay"]["params"]}
+    assert id(model.cls_token) in no_decay_ids
+    assert id(model.cls_token) not in decay_ids
+    assert id(model.linear.weight) in decay_ids

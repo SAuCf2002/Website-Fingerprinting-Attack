@@ -133,6 +133,7 @@ class FeatureDataBundle:
 
         self._train_dataset: FeatureDatasetProtocol | None = None
         self._train_loader: DataLoader | None = None
+        self._eval_train_loader: DataLoader | None = None
         self._val_dataset: FeatureDatasetProtocol | None = None
         self._val_loader: DataLoader | None = None
         self._test_dataset: FeatureDatasetProtocol | None = None
@@ -195,8 +196,19 @@ class FeatureDataBundle:
             flag=normalized_flag,
             max_samples=max_samples,
         )
+        loader = self._build_loader(dataset, shuffle=shuffle, drop_last=drop_last)
+        return dataset, loader
+
+    def _build_loader(
+        self,
+        dataset: FeatureDatasetProtocol,
+        *,
+        shuffle: bool,
+        drop_last: bool,
+    ) -> DataLoader:
+        """为已打开的数据集实例按显式策略构造 PyTorch DataLoader。"""
         # 直接使用 PyTorch 默认 collate_fn 堆叠 `(feature, label, padding_mask)` 三元组
-        loader = DataLoader(
+        return DataLoader(
             cast(Dataset, dataset),
             batch_size=self._batch_size,
             shuffle=shuffle,
@@ -206,7 +218,6 @@ class FeatureDataBundle:
             persistent_workers=self._num_workers > 0,
             prefetch_factor=4 if self._num_workers > 0 else None,
         )
-        return dataset, loader
 
     @property
     def metadata(self) -> DatasetMetadata:
@@ -242,13 +253,21 @@ class FeatureDataBundle:
         返回：
             DataLoader: 已就绪的训练集 DataLoader。
         """
-        if self._train_loader is None:
-            self._train_dataset, self._train_loader = self._open_split(
-                "TRAIN",
-                shuffle=False,
-                drop_last=False,
-            )
-        return self._train_loader
+        if self._eval_train_loader is None:
+            if self._train_dataset is None:
+                self._train_dataset, self._eval_train_loader = self._open_split(
+                    "TRAIN",
+                    shuffle=False,
+                    drop_last=False,
+                )
+            else:
+                # 训练模式复用已打开的只读 TRAIN 数据集，但独立构造不打乱、不丢尾批的评估 loader
+                self._eval_train_loader = self._build_loader(
+                    self._train_dataset,
+                    shuffle=False,
+                    drop_last=False,
+                )
+        return self._eval_train_loader
 
     def close(self) -> None:
         """幂等地关闭所有已打开的底层 HDF5 文件句柄。

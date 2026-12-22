@@ -72,10 +72,10 @@ def compute_masked_prefix_loss(
     """在 3D 序列 logits 上基于有效掩码按样本无放回采样至多 K 个位置并计算均值分类损失。
 
     使用时机：
-        供 `CountMamba`、`CountMambaCNN` 及其他输出 `(B, L_out, C)` 的模型在
-        `compute_train_loss(outputs, labels, padding_mask=...)` 钩子中调用。
-        - 若模型自身产生输出级 `feature_mask`（如 `CountMambaCNN`），直接传入 `valid_mask=feature_mask`；
-        - 若模型仅持有输入级 `padding_mask`（如 `CountMamba`），先经 `downsample_padding_mask` 对齐后再传入。
+        由 `engine.hooks.ModelHooks.compute_train_loss` 在模型声明 `prefix_supervision_samples`
+        并输出 3D logits `(B, L_out, C)` 时统一调用（遵守 ADR-0001，模型自身不反向导入 `engine`）。
+        - 若模型实现了 `output_valid_mask`（如因果 `CountMambaCNN`），由 `ModelHooks` 解析有效掩码后传入；
+        - 否则由 `ModelHooks` 调用 `downsample_padding_mask` 将输入级 `padding_mask` 对齐后传入。
 
     参数：
         outputs (torch.Tensor): 3D 分类 logits 张量，形状 `(B, L_out, C)`。
@@ -106,14 +106,14 @@ def compute_masked_prefix_loss(
     if not (0.0 <= label_smoothing < 1.0):
         raise ValueError(f"label_smoothing must be in [0.0, 1.0), got {label_smoothing}.")
 
-    batch_size = int(outputs.shape[0])
+    batch_size, out_len, num_classes = outputs.shape
     device = outputs.device
     mask_bool = valid_mask.to(device=device, dtype=torch.bool)
     is_multitab = num_tabs > 1
 
-    if is_multitab and (labels.ndim != 2 or labels.shape != (batch_size, outputs.shape[2])):
+    if is_multitab and (labels.ndim != 2 or labels.shape != (batch_size, num_classes)):
         raise ValueError(
-            f"Multi-label targets must have shape ({batch_size}, {outputs.shape[2]}), "
+            f"Multi-label targets must have shape ({batch_size}, {num_classes}), "
             f"got {tuple(labels.shape)}."
         )
     normalized_target = normalize_classification_targets(
@@ -127,35 +127,48 @@ def compute_masked_prefix_loss(
             f"Single-label targets must contain {batch_size} entries, got {normalized_target.shape[0]}."
         )
 
-    sample_losses: list[torch.Tensor] = []
-    for idx in range(batch_size):
-        valid_indices = torch.nonzero(mask_bool[idx], as_tuple=False).reshape(-1)
-        valid_count = int(valid_indices.numel())
-        if valid_count == 0:
-            # 单条样本无有效位时跳过，避免 padding 泄露进入损失或梯度
-            continue
-
-        if valid_count <= num_samples:
-            selected = valid_indices
-        else:
-            perm = torch.randperm(valid_count, device=device)[:num_samples]
-            selected = valid_indices[perm]
-
-        # 仅按 selected gather 有效位置 logits，padding 位置完全不参与计算图
-        selected_logits = outputs[idx, selected].float()
-        if is_multitab:
-            expanded_target = normalized_target[idx : idx + 1].expand(selected_logits.shape[0], -1)
-            loss_i = F.multilabel_soft_margin_loss(selected_logits, expanded_target)
-        else:
-            expanded_target = normalized_target[idx : idx + 1].expand(selected_logits.shape[0])
-            loss_i = F.cross_entropy(selected_logits, expanded_target, label_smoothing=label_smoothing)
-        sample_losses.append(loss_i)
-
-    if not sample_losses:
+    # 向量化无放回采样：有效位赋 [0, 1) 随机键，无效位赋 -inf 后取 top-k，消除逐样本 GPU->CPU 同步
+    sample_k = min(num_samples, out_len)
+    rand_keys = torch.rand((batch_size, out_len), device=device)
+    masked_keys = torch.where(mask_bool, rand_keys, torch.full_like(rand_keys, float("-inf")))
+    topk_indices = torch.topk(masked_keys, k=sample_k, dim=1, largest=True, sorted=False).indices
+    selected_valid = mask_bool.gather(1, topk_indices)  # (B, sample_k)
+    has_valid_sample = selected_valid.any(dim=1)  # (B,)
+    if not bool(has_valid_sample.any().item()):
         raise ValueError("valid_mask contains no True positions in the entire batch.")
 
-    # 按样本等权求均值，避免超长样本在梯度贡献上压倒短前缀样本
-    return torch.stack(sample_losses).mean()
+    gather_index = topk_indices.unsqueeze(-1).expand(-1, -1, num_classes)
+    selected_logits = outputs.gather(1, gather_index).float()
+    # 使用 torch.where 将无效槽位置零，保证 padding 中的 NaN/Inf 不参与损失且反向梯度严格为 0
+    safe_logits = torch.where(
+        selected_valid.unsqueeze(-1),
+        selected_logits,
+        torch.zeros_like(selected_logits),
+    )
+
+    flat_logits = safe_logits.reshape(batch_size * sample_k, num_classes)
+    if is_multitab:
+        flat_target = (
+            normalized_target.unsqueeze(1)
+            .expand(-1, sample_k, -1)
+            .reshape(batch_size * sample_k, num_classes)
+        )
+        per_pos_loss = F.multilabel_soft_margin_loss(
+            flat_logits, flat_target, reduction="none"
+        ).reshape(batch_size, sample_k)
+    else:
+        flat_target = normalized_target.unsqueeze(1).expand(-1, sample_k).reshape(-1)
+        per_pos_loss = F.cross_entropy(
+            flat_logits,
+            flat_target,
+            label_smoothing=label_smoothing,
+            reduction="none",
+        ).reshape(batch_size, sample_k)
+
+    valid_counts = selected_valid.sum(dim=1).clamp(min=1).float()
+    per_sample_loss = (per_pos_loss * selected_valid.float()).sum(dim=1) / valid_counts
+    # 按有效样本等权求均值，避免超长样本在梯度贡献上压倒短前缀样本
+    return per_sample_loss[has_valid_sample].mean()
 
 
 def sample_batch_prefixes(

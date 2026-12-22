@@ -300,3 +300,27 @@ def test_nd_layout_dimension_mismatch_and_invalid_last_indexs_fail_fast(tmp_path
     with pytest.raises(ValueError, match="last_indexs"):
         DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TEST")
     h5_bad.unlink()
+
+
+def test_eval_train_loader_keeps_tail_batch_in_training_mode(tmp_path: Path) -> None:
+    """验证训练模式下 get_or_open_eval_train_loader 不丢尾批，与纯评估模式语义一致。"""
+    X = np.zeros((5, 8, 1), dtype=np.float32)
+    y = np.array([0, 1, 2, 0, 1], dtype=np.int64)
+    for split in ("TRAIN", "VALID", "TEST"):
+        _write_h5_split(tmp_path / f"{split}.h5", X, y)
+
+    with FeatureDataBundle(
+        root_path=tmp_path,
+        data_type="MTAF",
+        batch_size=2,
+        num_workers=0,
+        pin_memory=False,
+        include_train=True,
+    ) as bundle:
+        # 训练 loader 启用 drop_last=True -> 仅产出 2 个满批（4 个样本）
+        assert bundle.train_loader is not None
+        assert sum(batch[0].shape[0] for batch in bundle.train_loader) == 4
+        # 评估准备用的训练 loader 必须覆盖全部 5 个样本（drop_last=False）
+        eval_train_loader = bundle.get_or_open_eval_train_loader()
+        assert eval_train_loader is not bundle.train_loader
+        assert sum(batch[0].shape[0] for batch in eval_train_loader) == 5
