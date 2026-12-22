@@ -1,8 +1,8 @@
 """命令行参数解析辅助工具（布尔解析、`--model_arg` 解析与工作区标签格式化）。"""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import re
+from collections.abc import Mapping, Sequence
 
 _TAG_SEPARATOR_RE = re.compile(r"[,/\\:\s]+")
 

@@ -135,7 +135,7 @@ class Mamba3(nn.Module):
         dt = torch.clamp(dt, min=dt_init_floor)
         dt_bias = dt + torch.log(-torch.expm1(-dt))
         self.dt_bias = nn.Parameter(dt_bias, requires_grad=True)
-        self.dt_bias._no_weight_decay = True
+        setattr(self.dt_bias, "_no_weight_decay", True)
 
         self.B_bias = nn.Parameter(
             1 + torch.zeros((self.nheads, self.mimo_rank, self.d_state), dtype=torch.float32, device=device),
@@ -151,7 +151,7 @@ class Mamba3(nn.Module):
 
         if use_D:
             self.D = nn.Parameter(torch.ones(self.nheads, device=device))
-            self.D._no_weight_decay = True
+            setattr(self.D, "_no_weight_decay", True)
         else:
             self.register_buffer("D", torch.zeros(self.nheads, device=device))
 

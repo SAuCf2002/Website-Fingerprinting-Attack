@@ -7,13 +7,11 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from conftest import create_synthetic_dataset as _create_synthetic_df_dataset
+from conftest import make_engine_config as _make_test_config
+from conftest import make_paths as _make_paths
+from conftest import make_train_config as _make_train_config
 
-from conftest import (
-    create_synthetic_dataset as _create_synthetic_df_dataset,
-    make_engine_config as _make_test_config,
-    make_paths as _make_paths,
-    make_train_config as _make_train_config,
-)
 from data_provider import DatasetMetadata
 from engine import Engine, EngineConfig
 from util.checkpoint import load_checkpoint_state_dict
@@ -172,6 +170,7 @@ def test_gradient_accumulation_and_validation_guards(tmp_path: Path) -> None:
         train_overrides={"gradient_accumulation_steps": 2, "train_epochs": 1},
     )
     with Engine(config, model_factory=_TinyLinearModel) as engine:
+        assert isinstance(engine.model, _TinyLinearModel)
         before = engine.model.proj.weight.detach().clone()
         metrics = engine.run(workspace)
         after = engine.model.proj.weight.detach().clone()
@@ -212,6 +211,7 @@ def test_non_finite_train_loss_and_gradient_are_skipped(tmp_path: Path) -> None:
     workspace = RunWorkspace.for_setting(paths, "flaky_step")
 
     with Engine(config, model_factory=FlakyStepModel) as engine:
+        assert isinstance(engine.model, FlakyStepModel)
         metrics = engine.run(workspace)
         assert torch.isfinite(engine.model.proj.weight).all()
         assert np.isfinite(metrics.total_loss)

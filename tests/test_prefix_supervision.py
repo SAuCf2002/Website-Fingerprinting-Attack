@@ -6,13 +6,14 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn as nn
-
 from conftest import (
     create_synthetic_dataset,
     make_engine_config,
-    make_paths as _make_paths,
-    make_train_config as _make_train_config,
 )
+from conftest import make_paths as _make_paths
+from conftest import make_train_config as _make_train_config
+
+import run as cli_run
 from data_provider import DatasetMetadata
 from engine import Engine
 from engine.prefix_supervision import (
@@ -20,7 +21,6 @@ from engine.prefix_supervision import (
     downsample_padding_mask,
     sample_batch_prefixes,
 )
-import run as cli_run
 from util.workspace import RunWorkspace
 
 
@@ -98,6 +98,7 @@ def test_k50_prefix_loss_samples_at_most_k_without_replacement() -> None:
         label_smoothing=0.1,
     )
     loss.backward()
+    assert outputs.grad is not None
 
     grad_nonzero_0 = outputs.grad[0].abs().sum(dim=-1) > 0
     grad_nonzero_1 = outputs.grad[1].abs().sum(dim=-1) > 0
@@ -125,6 +126,7 @@ def test_k50_prefix_loss_multitab_and_all_empty_guard() -> None:
     )
     assert torch.isfinite(loss)
     loss.backward()
+    assert outputs.grad is not None
     assert int((outputs.grad[0].abs().sum(dim=-1) > 0).sum().item()) == 2
     assert int((outputs.grad[1].abs().sum(dim=-1) > 0).sum().item()) == 2
 
@@ -232,6 +234,7 @@ def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_
         train_overrides={"learning_rate": 1e-2},
     )
     with Engine(cfg_3d, model_factory=DummyFeatureMask3DModel) as engine:
+        assert isinstance(engine.model, DummyFeatureMask3DModel)
         before = engine.model.proj.weight.detach().clone()
         engine.run(RunWorkspace.for_setting(paths, "dummy_3d_feature_mask"))
         after = engine.model.proj.weight.detach().clone()
@@ -262,6 +265,7 @@ def test_engine_integrates_3d_prefix_models_and_optional_2d_prefix_sampling(tmp_
             return compute_masked_prefix_loss(outputs, labels, down_mask, num_samples=50)
 
     with Engine(cfg_3d, model_factory=DummyPaddingMask3DModel) as engine:
+        assert isinstance(engine.model, DummyPaddingMask3DModel)
         before = engine.model.proj.weight.detach().clone()
         engine.run(RunWorkspace.for_setting(paths, "dummy_3d_padding_mask"))
         after = engine.model.proj.weight.detach().clone()

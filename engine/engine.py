@@ -1,8 +1,9 @@
 """统一网站指纹分类引擎：收口数据管道生命周期、Checkpoint 加载与训练/评估编排。"""
 from __future__ import annotations
 
-from collections.abc import Callable
 import os
+from collections.abc import Callable
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -116,6 +117,7 @@ class Engine:
             self.model.load_state_dict(resolution.state_dict, strict=True)
 
         train_stats: TrainStats | None = None
+        reported_checkpoint: Path | None
         if self.config.is_training:
             print("========== Start Training ==========")
             train_stats = self.train(

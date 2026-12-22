@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pytest
 import torch
-
 from conftest import create_synthetic_dataset, make_engine_config, make_paths
+
 from engine import Engine
 from model import REGISTERED_MODELS, get_model_class
 from util.checkpoint import load_checkpoint_state_dict

@@ -253,6 +253,7 @@ def cnn_step(
     if caches is None:
         caches = [[None, None] for _ in branch.blocks]
     for block, cache in zip(branch.blocks, caches):
+        assert isinstance(block, CausalConvBlock1d)
         residual = x
         x, cache[0] = conv_step(block.conv1.conv, x, cache[0])
         x = block.relu(block.bn1(x.unsqueeze(-1))).squeeze(-1)

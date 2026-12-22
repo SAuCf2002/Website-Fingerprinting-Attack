@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal, Protocol, cast, overload
 
 import torch
 import torch.nn as nn
@@ -19,7 +19,7 @@ from model.CountMambaCNN.attention import (
     PrefixOneCrossChannelAttention,
 )
 from model.CountMambaCNN.backbone import Mamba3
-from model.CountMambaCNN.cnn import CNNBranch, CNNDown, ChannelLayerNorm1d, cnn_step, conv_step
+from model.CountMambaCNN.cnn import ChannelLayerNorm1d, CNNBranch, CNNDown, cnn_step, conv_step
 from model.CountMambaCNN.head import FusionHead
 from model.CountMambaCNN.stem import CountStem, StemStreamState, get_1d_sincos_pos_embed
 
@@ -242,7 +242,7 @@ class ParallelBlock(nn.Module):
         self.droppaths = nn.ModuleList([
             DropPath(rate) if rate > 0.0 else nn.Identity() for rate in drop_rates
         ])
-        self.crosschannelattention: nn.Module = (
+        self.crosschannelattention: CrossChannelAttention | PrefixOneCrossChannelAttention = (
             PrefixOneCrossChannelAttention(channels, groups=32)
             if pool == 1
             else CrossChannelAttention(channels, groups=32, k=pool)
@@ -293,11 +293,17 @@ class ParallelBlock(nn.Module):
         """
         if state is None:
             state = StageStreamState(
-                mamba=[block.allocate_step_cache(cnn.shape[0]) for block in self.mamba_blocks],
+                mamba=[
+                    cast(_MambaStepBlock, block).allocate_step_cache(cnn.shape[0])
+                    for block in self.mamba_blocks
+                ],
             )
         cnn, state.cnn = cnn_step(self.cnn_branch, cnn, state.cnn)
         for idx, block in enumerate(self.mamba_blocks):
-            delta, state.mamba[idx] = block.step(self.pre_norms[idx](mamba), state.mamba[idx])
+            delta, state.mamba[idx] = cast(_MambaStepBlock, block).step(
+                self.pre_norms[idx](mamba),
+                state.mamba[idx],
+            )
             mamba = mamba + delta
         cnn, mamba, state.attention = self.crosschannelattention.step(cnn, mamba, state.attention)
         if self.do_downsample:
@@ -319,6 +325,14 @@ class ParallelBlock(nn.Module):
         )
 
 
+class _MambaStepBlock(Protocol):
+    """流式 Mamba3 块最小结构协议（供 `ParallelBlock.step` 静态类型收窄，兼容替身块）。"""
+
+    def allocate_step_cache(self, batch_size: int) -> Any: ...
+
+    def step(self, u_t: torch.Tensor, state: Any) -> tuple[torch.Tensor, Any]: ...
+
+
 class Model(nn.Module):
     """CountMambaCNN 主模型（`8192 x rows -> 256 x 1024 -> 512 x 512 -> 分类`）。
 
@@ -329,6 +343,7 @@ class Model(nn.Module):
     """
 
     prefix_supervision_samples: int = PREFIX_SUPERVISION_SAMPLES
+    pos_embed: torch.Tensor
 
     def __init__(
         self,
@@ -508,6 +523,26 @@ class Model(nn.Module):
         """清空默认流式推理状态缓存。"""
         self._stream_state = None
 
+    @overload
+    def step(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        *,
+        state: None = None,
+        return_state: Literal[False] = False,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]: ...
+
+    @overload
+    def step(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        *,
+        state: StreamState | None = None,
+        return_state: Literal[True],
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int], StreamState]: ...
+
     @torch.no_grad()
     def step(
         self,
@@ -566,17 +601,19 @@ class Model(nn.Module):
             if token is None:
                 continue
             position = current.columns
-            cnn = token
-            mamba = token + self.pos_embed[:, position // 8 - 1]
+            cnn: torch.Tensor | None = token
+            mamba: torch.Tensor | None = token + self.pos_embed[:, position // 8 - 1]
             for stage_idx, stage in enumerate(self.stages):
+                assert isinstance(stage, ParallelBlock)
+                assert cnn is not None and mamba is not None
                 cnn, mamba, current.stages[stage_idx] = stage.step(
                     cnn,
                     mamba,
                     current.stages[stage_idx],
                 )
-                if cnn is None:
+                if cnn is None or mamba is None:
                     break
-            if cnn is None:
+            if cnn is None or mamba is None:
                 continue
             feature = self.head.fuse(torch.cat((cnn, mamba), dim=1).unsqueeze(-1)).squeeze(-1)
             pooled, feature_count = current.accumulate_feature(feature, position)

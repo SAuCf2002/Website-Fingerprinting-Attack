@@ -9,8 +9,8 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
 import inspect
+from collections.abc import Callable, Iterable
 from typing import Any, Protocol
 
 import torch

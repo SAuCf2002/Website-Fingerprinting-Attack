@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import importlib
-from pathlib import Path
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 import pytest
@@ -12,9 +13,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from model import REGISTERED_MODELS, get_model_class
-from model.CountMambaCNN.attention import PrefixAttentionState
-from model.CountMambaCNN.model import StreamState
+from model.CountMambaCNN.attention import (
+    CrossChannelAttention,
+    PrefixAttentionState,
+    PrefixOneCrossChannelAttention,
+)
+from model.CountMambaCNN.model import ParallelBlock, StreamState
 from util.checkpoint import load_checkpoint_state_dict
+
+if TYPE_CHECKING:
+    from model.CountMambaCNN.model import Model as CountMambaCNNModel
 
 
 class _FakeMamba3Block(nn.Module):
@@ -79,19 +87,22 @@ def _make_model(
     droppath: float = 0.0,
     early_stage: bool = True,
     prefix_mask_mode: str = "padding",
-) -> nn.Module:
+) -> CountMambaCNNModel:
     model_cls = get_model_class("CountMambaCNN")
-    return model_cls(
-        num_class=num_class,
-        seq_len=seq_len,
-        wtcm_num_rows=wtcm_num_rows,
-        count_attention_pools=count_attention_pools,
-        count_pre_ln=count_pre_ln,
-        dropout=dropout,
-        droppath=droppath,
-        early_stage=early_stage,
-        prefix_mask_mode=prefix_mask_mode,
-        mamba_factory=_FakeMamba3Block,
+    return cast(
+        "CountMambaCNNModel",
+        model_cls(
+            num_class=num_class,
+            seq_len=seq_len,
+            wtcm_num_rows=wtcm_num_rows,
+            count_attention_pools=count_attention_pools,
+            count_pre_ln=count_pre_ln,
+            dropout=dropout,
+            droppath=droppath,
+            early_stage=early_stage,
+            prefix_mask_mode=prefix_mask_mode,
+            mamba_factory=_FakeMamba3Block,
+        ),
     )
 
 
@@ -154,7 +165,10 @@ def test_countmambacnn_key_counts_rows_and_dual_format_checkpoint_roundtrip(
 def test_countmambacnn_causal_attention_prefix_and_step() -> None:
     """验证 1/1 因果跨通道注意力的整段前缀模式与 O(1) 增量 `step()` 数值一致。"""
     model = _make_model(seq_len=65, wtcm_num_rows=17, count_attention_pools="1,1").eval()
-    attention = model.stages[0].crosschannelattention.eval()
+    stage0 = model.stages[0]
+    assert isinstance(stage0, ParallelBlock)
+    assert isinstance(stage0.crosschannelattention, PrefixOneCrossChannelAttention)
+    attention = stage0.crosschannelattention.eval()
     x, y = torch.randn(1, 256, 7), torch.randn(1, 256, 7)
     with torch.no_grad():
         expected = attention(x, y)
@@ -167,6 +181,7 @@ def test_countmambacnn_causal_attention_prefix_and_step() -> None:
             avg = F.relu(x[..., : t + 1].mean(-1))
             maximum = F.relu(x[..., : t + 1].max(-1).values)
             torch.testing.assert_close(channel(x)[..., t], channel.compute_channel_weights(avg, maximum))
+    assert state is not None
     assert isinstance(state[0], PrefixAttentionState)
     assert state[0].sum.shape == (1, 256)
 
@@ -206,7 +221,8 @@ def test_countmambacnn_causal_all_stride_phases_forward_step_chunks() -> None:
     x = torch.randn(1, 57, 17)
     with torch.no_grad():
         model.reset_step_cache()
-        outputs, positions = [], []
+        outputs: list[torch.Tensor] = []
+        positions: list[int] = []
         for t in range(57):
             logits, _, emitted = model.step(x[:, t : t + 1])
             outputs.extend(logits)
@@ -217,7 +233,8 @@ def test_countmambacnn_causal_all_stride_phases_forward_step_chunks() -> None:
             torch.testing.assert_close(outputs[idx], expected, atol=1e-5, rtol=3e-5)
 
         model.reset_step_cache()
-        chunk_outputs, chunk_positions = [], []
+        chunk_outputs: list[torch.Tensor] = []
+        chunk_positions: list[int] = []
         for start, end in ((0, 3), (3, 9), (9, 26), (26, 41), (41, 57)):
             logits, _, emitted = model.step(x[:, start:end])
             chunk_outputs.extend(logits)
@@ -252,10 +269,13 @@ def test_countmambacnn_causal_variable_lengths_external_states_and_guards() -> N
         model.step(torch.randn(1, 1, 17))
 
     global_model = _make_model(seq_len=65, wtcm_num_rows=17, count_attention_pools="16,4").eval()
+    global_stage0 = global_model.stages[0]
+    assert isinstance(global_stage0, ParallelBlock)
+    assert isinstance(global_stage0.crosschannelattention, CrossChannelAttention)
     with pytest.raises(RuntimeError, match="1,1"):
         global_model.step(torch.randn(1, 8, 17))
     with pytest.raises(RuntimeError, match="non-causal"):
-        global_model.stages[0].crosschannelattention.step(
+        global_stage0.crosschannelattention.step(
             torch.randn(1, 256),
             torch.randn(1, 256),
         )

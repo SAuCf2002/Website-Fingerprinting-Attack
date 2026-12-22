@@ -101,14 +101,14 @@ class Mamba2Block(nn.Module):
         dt = torch.clamp(dt, min=0.0001)
         inv_dt = dt + torch.log(-torch.expm1(-dt))
         self.dt_bias = nn.Parameter(inv_dt)
-        self.dt_bias._no_weight_decay = True
+        setattr(self.dt_bias, "_no_weight_decay", True)
 
         a_init = torch.empty(self.nheads, dtype=torch.float32).uniform_(1.0, 1.1)
         self.A_log = nn.Parameter(torch.log(a_init).float())
-        self.A_log._no_weight_decay = True
+        setattr(self.A_log, "_no_weight_decay", True)
 
         self.D = nn.Parameter(torch.ones(self.nheads))
-        self.D._no_weight_decay = True
+        setattr(self.D, "_no_weight_decay", True)
 
         self.norm = rms_norm_gated(
             self.d_inner,
@@ -209,7 +209,9 @@ class Mamba2Block(nn.Module):
         # 滚动因果卷积窗口并做逐通道点积
         conv_state = torch.roll(conv_state, shifts=-1, dims=-1)
         conv_state[:, :, -1] = xbc
-        xbc = torch.sum(conv_state * self.conv1d.weight.squeeze(1), dim=-1) + self.conv1d.bias
+        xbc = torch.sum(conv_state * self.conv1d.weight.squeeze(1), dim=-1)
+        if self.conv1d.bias is not None:
+            xbc = xbc + self.conv1d.bias
         xbc = self.act(xbc).to(dtype=dtype)
 
         x, b_mat, c_mat = torch.split(xbc, [self.d_inner, self.d_state, self.d_state], dim=-1)

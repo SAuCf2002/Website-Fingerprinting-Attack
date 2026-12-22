@@ -1,9 +1,9 @@
 """引擎不可变配置（`EngineConfig` / `TrainConfig`）与惰性模型构造器。"""
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-import inspect
 from pathlib import Path
 from types import MappingProxyType, UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints

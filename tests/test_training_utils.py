@@ -164,6 +164,7 @@ def test_str2bool_parses_truthy_falsy_and_rejects_invalid():
 def test_runtime_set_seed_and_resolve_device() -> None:
     """验证 util.runtime.set_seed 的可复现性以及 resolve_device 的设备解析与 CUDA 快速失败。"""
     import random
+
     import numpy as np
 
     set_seed(1234, use_cuda=False)

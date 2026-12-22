@@ -1,5 +1,6 @@
 """Contract tests for dual-format checkpoint loading and unwrapping (util.checkpoint)."""
 from collections import OrderedDict
+
 import pytest
 import torch
 import torch.nn as nn
