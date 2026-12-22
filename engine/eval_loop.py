@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader
 
 from data_provider import DatasetMetadata, prepare_batch
 from engine.hooks import ModelHooks
-from util.metrics import EvalMetrics, get_metrics
+from util.metrics import EvalMetrics, compute_eval_metrics
 
 
 @dataclass(frozen=True)
@@ -93,7 +93,7 @@ def run_eval_loop(
     avg_loss = weighted_loss_sum / total_samples
     cat_logits = torch.cat(all_logits, dim=0)
     cat_labels = torch.cat(all_labels, dim=0)
-    metrics = get_metrics(
+    metrics = compute_eval_metrics(
         cat_logits,
         cat_labels,
         avg_loss,

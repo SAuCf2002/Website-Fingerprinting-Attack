@@ -33,7 +33,7 @@ class EvalMetrics(Mapping[str, float]):
     """不可变评估指标值对象：封装单/多标签指标字典、核心监控指标与标准文本格式化。
 
     使用时机：
-        由 `get_metrics()` 构建并贯穿 `EvalResult`、`run_train_loop`、`RunSummary` 与
+        由 `compute_eval_metrics()` 构建并贯穿 `EvalResult`、`run_train_loop`、`RunSummary` 与
         `Engine.run()/validate()/test()`。同时实现只读 `Mapping[str, float]` 协议，
         调用方既可通过 `metrics.primary_score` / `metrics.format_lines()` 消费强类型语义，
         也可直接按 `metrics['f1']`、`metrics['total_loss']` 等只读字典方式访问。
@@ -132,7 +132,7 @@ def classification_metrics(predictions, labels, total_loss: float, num_classes: 
     """一次向量化混淆矩阵计算同时返回单标签分类全部核心指标。
 
     使用时机：
-        验证或测试阶段已有离散类别预测结果时直接调用（由 `get_metrics` 在单标签模式下调用）。
+        验证或测试阶段已有离散类别预测结果时直接调用（由 `compute_eval_metrics` 在单标签模式下调用）。
 
     参数：
         predictions (array-like): 模型预测类别索引，长度 N（内部展平为一维）。
@@ -218,7 +218,7 @@ def topk_precision_ap(preds, trues, max_k: int = 5) -> dict[str, float]:
     return results
 
 
-def get_metrics(
+def compute_eval_metrics(
     outputs: torch.Tensor,
     labels: torch.Tensor,
     total_loss: float,

@@ -86,7 +86,7 @@ class FeatureDataBundle:
         - 训练模式（`include_train=True`）：打开 `TRAIN`（`shuffle=True, drop_last=True`）、
           `VALID`（按需应用 `val_max_samples` 与 `shuffle_val`）与 `TEST`；
         - 纯评估模式（`include_train=False`）：仅打开 `TEST`，若模型在评估前调用 `prepare_eval`
-          则通过 `get_or_open_eval_train_loader()` 按 `shuffle=False, drop_last=False` 懒打开 `TRAIN`。
+          则通过 `get_eval_train_loader()` 按 `shuffle=False, drop_last=False` 懒打开 `TRAIN`。
         退出上下文或初始化中途失败时自动关闭全部底层 HDF5 文件句柄。
     """
 
@@ -179,7 +179,7 @@ class FeatureDataBundle:
         """按显式策略打开单个只读划分并构造对应 PyTorch DataLoader。
 
         使用时机：
-            内部辅助函数，由 `__init__` 与 `get_or_open_eval_train_loader` 调用。
+            内部辅助函数，由 `__init__` 与 `get_eval_train_loader` 调用。
 
         参数：
             flag (str): 数据划分名称（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`）。
@@ -239,7 +239,7 @@ class FeatureDataBundle:
         """返回测试集 DataLoader（始终可用，`shuffle=False, drop_last=False`）。"""
         return self._test_loader
 
-    def get_or_open_eval_train_loader(self) -> DataLoader:
+    def get_eval_train_loader(self) -> DataLoader:
         """获取供评估前准备（如 Holmes `prepare_eval` 构建类别原型）使用的训练集 DataLoader。
 
         使用时机：

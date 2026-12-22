@@ -94,7 +94,7 @@ def test_capture_logs_mirrors_and_preserves_pytest_capsys(tmp_path: Path, capsys
     assert "after-capture-still-captured" not in log_content
 
 
-def test_resolve_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp_path: Path) -> None:
+def test_prepare_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp_path: Path) -> None:
     """验证全新训练、本地续训、外部微调与外部纯评估 4 种 checkpoint 解析语义。"""
     paths = _make_paths(tmp_path)
     model = nn.Linear(4, 2)
@@ -102,7 +102,7 @@ def test_resolve_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp
 
     # 1) 全新训练：创建目录、不加载权重、无历史基线
     ws_fresh = RunWorkspace.for_setting(paths, "fresh_run")
-    res_fresh = ws_fresh.resolve_checkpoint(is_training=True)
+    res_fresh = ws_fresh.prepare_checkpoint(is_training=True)
     assert res_fresh.state_dict is None
     assert res_fresh.best_score is None
     assert res_fresh.loaded_path is None
@@ -112,7 +112,7 @@ def test_resolve_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp
     # 2) 本地续训：加载工作区权重并读取同目录历史 test_results.txt 基线
     torch.save(expected, ws_fresh.checkpoint_path)
     ws_fresh.report_path.write_text("F1: 0.880000\n", encoding="utf-8")
-    res_resume = ws_fresh.resolve_checkpoint(is_training=True, use_pretrained=True, num_tabs=1)
+    res_resume = ws_fresh.prepare_checkpoint(is_training=True, use_pretrained=True, num_tabs=1)
     assert res_resume.best_score == pytest.approx(0.88)
     assert res_resume.loaded_path == ws_fresh.checkpoint_path
     for key, ref in expected.items():
@@ -123,7 +123,7 @@ def test_resolve_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp
     external_ckpt.parent.mkdir(parents=True)
     torch.save({"model": expected, "epoch": 10}, external_ckpt)
 
-    res_finetune = ws_fresh.resolve_checkpoint(
+    res_finetune = ws_fresh.prepare_checkpoint(
         is_training=True,
         pretrained_model=external_ckpt,
         use_pretrained=True,
@@ -137,7 +137,7 @@ def test_resolve_checkpoint_semantics_across_fresh_resume_and_external_modes(tmp
 
     # 4) 外部纯评估：loaded_path 指向外部文件（供报告统计真实体积），且不提前创建空目录
     ws_ext_eval = RunWorkspace.for_setting(paths, "external_eval_run")
-    res_ext_eval = ws_ext_eval.resolve_checkpoint(
+    res_ext_eval = ws_ext_eval.prepare_checkpoint(
         is_training=False,
         pretrained_model=external_ckpt,
         num_tabs=1,

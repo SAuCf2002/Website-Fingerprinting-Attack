@@ -174,7 +174,7 @@ def test_countmamba_multitab_and_validation_errors() -> None:
 
 
 def test_countmamba_single_label_streaming_step_outputs() -> None:
-    """验证单标签 CountMamba `step()` 每 6 列产出一次 logits 与置信度。"""
+    """验证单标签 CountMamba `stream_forward()` 与逐列 `step()` 增量推进严格一致且每 6 列产出一次 logits。"""
     model_cls = get_model_class("CountMamba")
     model = model_cls(
         num_class=5,
@@ -185,8 +185,15 @@ def test_countmamba_single_label_streaming_step_outputs() -> None:
     ).eval()
     x = torch.randn(2, 24, 8)
     mask = torch.ones(2, 24, dtype=torch.bool)
-    step_logits, step_confs, step_positions = model.step(x, mask)
+    step_logits, step_confs, step_positions = model.stream_forward(x, mask)
     assert step_positions == [6, 12, 18, 24]
     assert len(step_logits) == 4
     assert all(item.shape == (2, 5) for item in step_logits)
     assert all(item.shape == (2,) for item in step_confs)
+
+    # 逐列调用 step() 应与 stream_forward() 产出完全一致
+    model.reset_step_cache()
+    manual_logits = [out for t in range(24) if (out := model.step(x[:, t, :])) is not None]
+    assert len(manual_logits) == len(step_logits)
+    for expected, actual in zip(step_logits, manual_logits):
+        assert torch.equal(expected, actual)

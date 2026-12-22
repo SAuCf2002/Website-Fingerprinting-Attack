@@ -17,7 +17,7 @@ _OPTIMIZER_MAP = {
 SUPPORTED_OPTIMIZERS: tuple[str, ...] = tuple(_OPTIMIZER_MAP.keys())
 
 
-def _should_not_decay(
+def _is_no_decay_param(
     name: str,
     param: torch.Tensor,
     explicit_no_decay: set[str],
@@ -77,7 +77,7 @@ def build_param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict
         # 跳过已冻结（requires_grad=False）的参数
         if not param.requires_grad:
             continue
-        if _should_not_decay(name, param, explicit_no_decay):
+        if _is_no_decay_param(name, param, explicit_no_decay):
             no_decay_params.append(param)
         else:
             decay_params.append(param)

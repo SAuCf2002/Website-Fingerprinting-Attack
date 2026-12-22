@@ -144,7 +144,7 @@ def test_feature_data_bundle_eval_only_and_lazy_eval_train_loader(tmp_path: Path
         assert bundle.metadata.num_samples == 3
         assert sum(batch[0].shape[0] for batch in bundle.test_loader) == 3
 
-        eval_train_loader = bundle.get_or_open_eval_train_loader()
+        eval_train_loader = bundle.get_eval_train_loader()
         # 5 条样本、batch_size=2：纯评估懒加载不丢弃尾批，确保原型统计覆盖 100% 训练样本且顺序确定
         batches = list(eval_train_loader)
         assert sum(batch[0].shape[0] for batch in batches) == 5
@@ -258,7 +258,7 @@ def test_nd_layout_adapters_metadata_mask_eval_train_loader_and_build_model_inje
         assert meta.num_class == 3
 
         # 验证单样本形状与 last_indexs 掩码对齐
-        eval_train_loader = bundle.get_or_open_eval_train_loader()
+        eval_train_loader = bundle.get_eval_train_loader()
         batches = list(eval_train_loader)
         assert sum(batch[0].shape[0] for batch in batches) == 5
         bx, _by, bmask = prepare_batch(torch.device("cpu"), batches[0])
@@ -303,7 +303,7 @@ def test_nd_layout_dimension_mismatch_and_invalid_last_indexs_fail_fast(tmp_path
 
 
 def test_eval_train_loader_keeps_tail_batch_in_training_mode(tmp_path: Path) -> None:
-    """验证训练模式下 get_or_open_eval_train_loader 不丢尾批，与纯评估模式语义一致。"""
+    """验证训练模式下 get_eval_train_loader 不丢尾批，与纯评估模式语义一致。"""
     X = np.zeros((5, 8, 1), dtype=np.float32)
     y = np.array([0, 1, 2, 0, 1], dtype=np.int64)
     for split in ("TRAIN", "VALID", "TEST"):
@@ -321,6 +321,6 @@ def test_eval_train_loader_keeps_tail_batch_in_training_mode(tmp_path: Path) -> 
         assert bundle.train_loader is not None
         assert sum(batch[0].shape[0] for batch in bundle.train_loader) == 4
         # 评估准备用的训练 loader 必须覆盖全部 5 个样本（drop_last=False）
-        eval_train_loader = bundle.get_or_open_eval_train_loader()
+        eval_train_loader = bundle.get_eval_train_loader()
         assert eval_train_loader is not bundle.train_loader
         assert sum(batch[0].shape[0] for batch in eval_train_loader) == 5

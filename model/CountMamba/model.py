@@ -269,7 +269,7 @@ class Model(nn.Module):
         """重置单标签流式增量推理缓存。
 
         使用时机：
-            开始一条新流量序列的 `step()` 推理前调用。
+            开始一条新流量序列的 `step()` 或 `stream_forward()` 增量推理前调用。
 
         参数：
             无
@@ -278,24 +278,28 @@ class Model(nn.Module):
             None
         """
         if self.num_tabs != 1:
-            raise RuntimeError("CountMamba.step() only supports single-label models.")
+            raise RuntimeError("CountMamba streaming only supports single-label models.")
         self.local_model.reset_step_cache()
         self._mamba_states = None
         self._history_feature = None
         self._patch_index = 0
 
-    def _step_column(self, x_t: torch.Tensor) -> torch.Tensor | None:
-        """接收单个原始 TAM 列并更新因果 CNN 与 Mamba2 流式状态。
+    @torch.no_grad()
+    def step(self, x_t: torch.Tensor) -> torch.Tensor | None:
+        """单步增量推进：接收单个原始 TAM 列并更新因果 CNN 与 Mamba2 流式状态。
 
         使用时机：
-            内部辅助方法，由 `step()` 逐列调用。
+            需要按 Mamba 官方风格逐列推进单标签流式推理时直接调用；
+            开始新序列前需先调用 `reset_step_cache()`。
 
         参数：
-            x_t (torch.Tensor): 当前时刻列特征，形状 `(B, num_channels)`。
+            x_t (torch.Tensor): 当前时刻单列特征，形状 `(B, num_channels)`。
 
         返回：
-            torch.Tensor | None: 凑齐新 patch 时返回 `(B, num_class)` logits，否则返回 `None`。
+            torch.Tensor | None: 凑齐新 patch（每 6 列）时返回 `(B, num_class)` logits，否则返回 `None`。
         """
+        if self.num_tabs != 1:
+            raise RuntimeError("CountMamba.step() only supports single-label models.")
         batch_size = x_t.shape[0]
         device = x_t.device
 
@@ -332,15 +336,15 @@ class Model(nn.Module):
         return self.fc(self._history_feature)
 
     @torch.no_grad()
-    def step(
+    def stream_forward(
         self,
         x: torch.Tensor,
         mask: torch.Tensor,
     ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]:
-        """执行单标签流式增量推理（逐列输入，每 6 列输出一次预测与置信度）。
+        """整条序列的单标签流式评测封装（逐列调用 `step()`，每 6 列输出一次预测与置信度）。
 
         使用时机：
-            离线评测早期预测曲线时调用。
+            离线评测早期预测曲线（如 `incremental_inference.py`）时调用。
 
         参数：
             x (torch.Tensor): 原始 TAM 矩阵，形状 `(B, L, num_channels)`。
@@ -360,7 +364,7 @@ class Model(nn.Module):
         step_positions: list[int] = []
 
         for t in range(stop_t):
-            logits = self._step_column(x[:, t, :])
+            logits = self.step(x[:, t, :])
             if logits is None:
                 continue
             step_positions.append(t + 1)
