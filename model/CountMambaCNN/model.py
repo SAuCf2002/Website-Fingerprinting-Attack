@@ -341,6 +341,7 @@ class Model(nn.Module):
         dropout: float = 0.1,
         droppath: float = 0.2,
         early_stage: bool = True,
+        prefix_mask_mode: str = "padding",
         num_tabs: int = 1,
         *,
         mamba_factory: Callable[[int], nn.Module] | None = None,
@@ -357,6 +358,8 @@ class Model(nn.Module):
             dropout (float): 分类头 Dropout 概率，默认 `0.1`。
             droppath (float): Mamba3 残差分支线性递增 DropPath 上界，默认 `0.2`。
             early_stage (bool): 训练期是否输出 3D 逐时间步 logits 并由 `ModelHooks` 接入 K50 前缀监督，默认 `True`。
+            prefix_mask_mode (str): 非因果模式下 3D 前缀监督有效掩码策略（`'padding'` 委托引擎通用下采样，
+                `'valid'` 返回模型输出有效掩码）；因果 `1,1` 模式始终返回严格因果有效掩码。
             num_tabs (int): 标签页数量（CountMambaCNN 仅支持单标签 `1`）。
             mamba_factory (Callable[[int], nn.Module] | None): 可选 Mamba3 替身工厂（仅供 CPU 单测）。
 
@@ -370,6 +373,10 @@ class Model(nn.Module):
             raise ValueError(f"num_class must be >= 1, got {num_class}.")
         if not (0 < seq_len <= MAX_SEQ_LEN):
             raise ValueError(f"CountMambaCNN requires 1 <= seq_len <= {MAX_SEQ_LEN}, got {seq_len}.")
+        if prefix_mask_mode not in ("padding", "valid"):
+            raise ValueError(
+                f"CountMambaCNN prefix_mask_mode must be 'padding' or 'valid', got {prefix_mask_mode!r}."
+            )
 
         self.num_class = num_class
         self.max_input_length = seq_len
@@ -378,6 +385,7 @@ class Model(nn.Module):
         self.pre_ln = bool(count_pre_ln)
         self.input_rows = int(num_channels if wtcm_num_rows is None else wtcm_num_rows)
         self.early_stage = bool(early_stage)
+        self.prefix_mask_mode = prefix_mask_mode
 
         # 严格保持 patch_embed / pos_embed / stages / head 键名结构不变
         self.patch_embed = CountStem(self.input_rows, causal=self.causal)
@@ -410,23 +418,31 @@ class Model(nn.Module):
         self.head = FusionHead(STAGE2_DIM, num_class, dropout, norm_layer=ChannelLayerNorm1d)
         self._stream_state: StreamState | None = None
 
-    def output_valid_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor:
-        """将输入级有效掩码 `(B, L)` 映射为输出级特征步有效掩码 `(B, feature_count)`。
+    def _compute_feature_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor:
+        """计算输出级布尔有效掩码 `(B, feature_count)`，供前向池化与 `output_valid_mask` 复用。"""
+        lengths = padding_mask.gt(0).sum(dim=1)
+        # 因果模式在 8, 24, 40, ... 发射；全局模式按零填充前缀槽位计数
+        valid_count = (lengths // 8 + 1) // 2 if self.causal else (lengths + 15) // 16
+        return torch.arange(feature_count, device=padding_mask.device).unsqueeze(0) < valid_count.unsqueeze(1)
+
+    def output_valid_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor | None:
+        """为引擎 3D 前缀监督提供输出级有效掩码 `(B, feature_count)` 或委托通用下采样。
 
         使用时机：
-            前向池化与 `compute_train_loss`（K50 前缀监督）时调用。
+            由 `engine.hooks.ModelHooks` 在 3D 前缀监督阶段调用。
+            严格因果 `1,1` 模式或非因果 `prefix_mask_mode='valid'` 模式返回精确布尔有效掩码；
+            非因果 `prefix_mask_mode='padding'` 模式返回 `None`，委托引擎回退至通用 `padding_mask` 下采样。
 
         参数：
             padding_mask (torch.Tensor): 输入级布尔/数值有效掩码，形状 `(B, L)`。
             feature_count (int): 下采样后的输出时间步长度。
 
         返回：
-            torch.Tensor: 输出级布尔有效掩码，形状 `(B, feature_count)`。
+            torch.Tensor | None: 输出级布尔有效掩码 `(B, feature_count)`，或 `None`。
         """
-        lengths = padding_mask.gt(0).sum(dim=1)
-        # 因果模式在 8, 24, 40, ... 发射；全局模式按零填充前缀槽位计数
-        valid_count = (lengths // 8 + 1) // 2 if self.causal else (lengths + 15) // 16
-        return torch.arange(feature_count, device=padding_mask.device).unsqueeze(0) < valid_count.unsqueeze(1)
+        if not self.causal and self.prefix_mask_mode == "padding":
+            return None
+        return self._compute_feature_mask(padding_mask, feature_count)
 
     def forward(
         self,
@@ -480,7 +496,7 @@ class Model(nn.Module):
         mamba = features + self.pos_embed[:, : features.shape[-1]].transpose(1, 2)
         for stage in self.stages:
             cnn, mamba = stage(cnn, mamba)
-        feature_mask = self.output_valid_mask(valid, cnn.shape[-1])
+        feature_mask = self._compute_feature_mask(valid, cnn.shape[-1])
         return self.head(
             cnn,
             mamba,

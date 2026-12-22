@@ -15,7 +15,12 @@ import run
 from run_configs import countmamba as countmamba_launcher
 from run_configs import countmambacnn as countmambacnn_launcher
 from run_configs import df as df_launcher
-from run_configs.launcher import PROJECT_ROOT, ModelLaunchSpec, run_model_launcher
+from run_configs.launcher import (
+    PROJECT_ROOT,
+    LaunchStageSpec,
+    ModelLaunchSpec,
+    run_model_launcher,
+)
 
 
 def test_df_launcher_emits_valid_run_cli_args_via_runner_seam() -> None:
@@ -234,6 +239,111 @@ def test_countmamba_family_launchers_emit_valid_run_cli_args(
     assert parsed.dataset_id == "SYN_DS"
     assert parsed.prefix_sampling is expected_prefix
     if expected_model == "CountMambaCNN":
-        assert parsed.count_pre_ln is True
+        assert parsed.model_arg == ["count_pre_ln=True"]
     else:
-        assert parsed.count_pre_ln is False
+        assert parsed.model_arg == []
+
+
+def test_multistage_launcher_chains_deterministic_checkpoint_in_dry_run_and_exec(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    """验证多阶段 LaunchStageSpec 自动通过 RunWorkspace 确定性串联 Stage 1 -> Stage 2 --pretrained_model。"""
+    from util.cli import format_model_arg_tags, parse_model_args
+    from util.paths import resolve_project_paths
+    from util.workspace import RunWorkspace
+
+    ckpt_root = tmp_path / "ckpt"
+    spec = ModelLaunchSpec(
+        name="TwoStageDemo",
+        base_args={
+            "model": "CountMambaCNN",
+            "weight_decay": "0.01",
+            "label_smoothing": "0.05",
+        },
+        model_args={"count_pre_ln": "True"},
+        suites={"demo": ("DS_TWO_STAGE",)},
+        default_suite="demo",
+        default_description="two_stage",
+        stages=(
+            LaunchStageSpec(
+                name="pretrain",
+                args={"train_epochs": "30", "learning_rate": "0.001"},
+            ),
+            LaunchStageSpec(
+                name="finetune",
+                args={"train_epochs": "10", "learning_rate": "0.0001"},
+                model_args={"prefix_mask_mode": "valid"},
+                chain_from_previous=True,
+            ),
+        ),
+    )
+
+    paths = resolve_project_paths(checkpoint_root=ckpt_root)
+    expected_stage1_ckpt = RunWorkspace.from_params(
+        paths,
+        model="CountMambaCNN",
+        dataset_id="DS_TWO_STAGE",
+        description="two_stage_pretrain",
+        weight_decay=0.01,
+        itr=1,
+        itr_idx=0,
+        label_smoothing=0.05,
+        extra_tags=format_model_arg_tags(parse_model_args(["count_pre_ln=True"])),
+    ).checkpoint_path
+
+    # 1. --dry-run 打印两条完整命令（含精确 --pretrained_model 路径）且不触发 runner
+    dry_cmds: list[list[str]] = []
+    exit_code = run_model_launcher(
+        spec,
+        ["--suite", "demo", "--checkpoint_root", str(ckpt_root), "--dry-run"],
+        runner=lambda cmd, _cwd: dry_cmds.append(cmd),
+    )
+    assert exit_code == 0
+    assert dry_cmds == []
+    out = capsys.readouterr().out
+    assert "[1/2] DS_TWO_STAGE (two_stage_pretrain)" in out
+    assert "[2/2] DS_TWO_STAGE (two_stage_finetune)" in out
+    assert "--pretrained_model" in out
+    assert str(expected_stage1_ckpt) in out
+
+    # 2. 真实执行（注入 runner）发出两条可被 run.build_parser() 无误解析的命令
+    recorded_cmds: list[list[str]] = []
+    exit_code = run_model_launcher(
+        spec,
+        ["--suite", "demo", "--checkpoint_root", str(ckpt_root)],
+        runner=lambda cmd, _cwd: recorded_cmds.append(cmd),
+    )
+    assert exit_code == 0
+    assert len(recorded_cmds) == 2
+
+    stage1 = run.build_parser().parse_args(recorded_cmds[0][2:])
+    stage2 = run.build_parser().parse_args(recorded_cmds[1][2:])
+    assert stage1.description == "two_stage_pretrain"
+    assert stage1.pretrained_model is None
+    assert stage1.train_epochs == 30
+    assert stage1.learning_rate == 0.001
+    assert stage1.model_arg == ["count_pre_ln=True"]
+
+    assert stage2.description == "two_stage_finetune"
+    assert stage2.pretrained_model == str(expected_stage1_ckpt)
+    assert stage2.train_epochs == 10
+    assert stage2.learning_rate == 0.0001
+    assert stage2.model_arg == ["count_pre_ln=True", "prefix_mask_mode=valid"]
+
+    # 3. 串联阶段遇到 --itr > 1 快速报错；首阶段设置 chain_from_previous=True 在构造期即报错
+    with pytest.raises(ValueError, match="itr=1"):
+        run_model_launcher(
+            spec,
+            ["--suite", "demo", "--checkpoint_root", str(ckpt_root), "--dry-run", "--", "--itr", "2"],
+        )
+
+    with pytest.raises(ValueError, match="first stage"):
+        ModelLaunchSpec(
+            name="BadChain",
+            base_args={"model": "DF"},
+            suites={"demo": ("DS_1",)},
+            default_suite="demo",
+            default_description="bad",
+            stages=(LaunchStageSpec(name="only", chain_from_previous=True),),
+        )

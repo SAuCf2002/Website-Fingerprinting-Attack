@@ -78,6 +78,7 @@ def _make_model(
     dropout: float = 0.0,
     droppath: float = 0.0,
     early_stage: bool = True,
+    prefix_mask_mode: str = "padding",
 ) -> nn.Module:
     model_cls = get_model_class("CountMambaCNN")
     return model_cls(
@@ -89,6 +90,7 @@ def _make_model(
         dropout=dropout,
         droppath=droppath,
         early_stage=early_stage,
+        prefix_mask_mode=prefix_mask_mode,
         mamba_factory=_FakeMamba3Block,
     )
 
@@ -284,7 +286,7 @@ def test_countmambacnn_causal_backward_and_k50_prefix_loss() -> None:
     outputs = model(x, mask)
     assert outputs.shape == (2, 3, 95)
 
-    hooks = ModelHooks(model, num_tabs=1, label_smoothing=0.05, prefix_mask_mode="padding")
+    hooks = ModelHooks(model, num_tabs=1, label_smoothing=0.05)
     poisoned = outputs.detach().clone().requires_grad_(True)
     with torch.no_grad():
         poisoned[0, 1:] = float("nan")
@@ -305,51 +307,69 @@ def test_countmambacnn_causal_backward_and_k50_prefix_loss() -> None:
     assert missing == []
 
 
-def test_prefix_mask_mode_padding_default_and_valid_opt_in() -> None:
-    """验证非因果模型默认使用 padding_mask 下采样，显式 prefix_mask_mode='valid' 时适配 output_valid_mask。"""
-    import run as cli_run
+def test_prefix_mask_mode_encapsulated_in_countmambacnn_and_hook_fallback() -> None:
+    """验证 prefix_mask_mode 收口在 CountMambaCNN 构造参数，且 ModelHooks 统一按 output_valid_mask 返回值回退。"""
     from engine.hooks import ModelHooks
 
-    parsed_default = cli_run.build_parser().parse_args(
-        ["--model", "CountMambaCNN", "--dataset_id", "SYN", "--is_training", "True"]
-    )
-    assert parsed_default.prefix_mask_mode == "padding"
-    parsed_valid = cli_run.build_parser().parse_args(
-        [
-            "--model",
-            "CountMambaCNN",
-            "--dataset_id",
-            "SYN",
-            "--is_training",
-            "True",
-            "--prefix_mask_mode",
-            "valid",
-        ]
-    )
-    assert parsed_valid.prefix_mask_mode == "valid"
+    mask = torch.zeros(2, 48, dtype=torch.bool)
+    mask[0, :17] = True
+    mask[1, :48] = True
 
-    class _CustomMaskModel(nn.Module):
+    # 1. CountMambaCNN 因果模式无论 prefix_mask_mode 为何均返回严格因果布尔掩码
+    causal_pad = _make_model(seq_len=65, count_attention_pools="1,1", prefix_mask_mode="padding")
+    causal_mask = causal_pad.output_valid_mask(mask, 3)
+    assert causal_mask is not None
+    assert causal_mask[0].tolist() == [True, False, False]
+
+    # 2. CountMambaCNN 非因果模式：默认 padding 返回 None（委托引擎通用下采样），valid 返回显式掩码
+    non_causal_pad = _make_model(seq_len=65, count_attention_pools="16,4", prefix_mask_mode="padding")
+    assert non_causal_pad.output_valid_mask(mask, 3) is None
+
+    non_causal_valid = _make_model(seq_len=65, count_attention_pools="16,4", prefix_mask_mode="valid")
+    valid_mask = non_causal_valid.output_valid_mask(mask, 3)
+    assert valid_mask is not None
+    assert valid_mask[0].tolist() == [True, True, False]
+
+    # 3. 非法 prefix_mask_mode 立即在模型构造期报 ValueError
+    with pytest.raises(ValueError, match="prefix_mask_mode"):
+        _make_model(seq_len=65, prefix_mask_mode="invalid")
+
+    # 4. ModelHooks 仅依据 output_valid_mask 返回 Tensor 或 None 决策，不探测 model.causal
+    class _ReturnNoneMaskModel(nn.Module):
         prefix_supervision_samples = 50
-        causal = False
 
-        def __init__(self) -> None:
+        def __init__(self, return_tensor: bool) -> None:
             super().__init__()
-            self.called = False
+            self.return_tensor = return_tensor
+            self.calls = 0
 
-        def output_valid_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor:
-            self.called = True
-            return torch.ones((padding_mask.shape[0], feature_count), dtype=torch.bool, device=padding_mask.device)
+        def output_valid_mask(self, padding_mask: torch.Tensor, feature_count: int) -> torch.Tensor | None:
+            self.calls += 1
+            if not self.return_tensor:
+                return None
+            out = torch.zeros((padding_mask.shape[0], feature_count), dtype=torch.bool, device=padding_mask.device)
+            out[:, 0] = True
+            return out
 
-    probe = _CustomMaskModel()
-    out = torch.randn(2, 4, 5)
+    out = torch.randn(2, 4, 5, requires_grad=True)
     labels = torch.tensor([0, 1])
-    mask = torch.ones(2, 16, dtype=torch.bool)
+    in_mask = torch.ones(2, 16, dtype=torch.bool)
 
-    ModelHooks(probe, num_tabs=1, prefix_mask_mode="padding").compute_train_loss(out, labels, padding_mask=mask)
-    assert probe.called is False
+    probe_none = _ReturnNoneMaskModel(return_tensor=False)
+    loss_none = ModelHooks(probe_none, num_tabs=1).compute_train_loss(out, labels, padding_mask=in_mask)
+    assert probe_none.calls == 1
+    assert torch.isfinite(loss_none)
 
-    ModelHooks(probe, num_tabs=1, prefix_mask_mode="valid").compute_train_loss(out, labels, padding_mask=mask)
-    assert probe.called is True
+    probe_tensor = _ReturnNoneMaskModel(return_tensor=True)
+    out2 = out.detach().clone().requires_grad_(True)
+    with torch.no_grad():
+        out2[:, 1:] = float("nan")
+    hooks_tensor = ModelHooks(probe_tensor, num_tabs=1)
+    # 5. 验证 ModelHooks 在 __init__ 期一次性绑定钩子：后续移除模型属性不影响已绑定的钩子
+    probe_tensor.output_valid_mask = None  # type: ignore[assignment]
+    loss_tensor = hooks_tensor.compute_train_loss(out2, labels, padding_mask=in_mask)
+    assert probe_tensor.calls == 1
+    assert torch.isfinite(loss_tensor)
 
 
 def test_countmambacnn_global_and_causal_weights_are_mutually_loadable() -> None:

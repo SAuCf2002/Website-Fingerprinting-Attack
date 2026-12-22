@@ -11,7 +11,12 @@ from typing import Protocol, cast
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from data_provider.dataset import DatasetMetadata, FeatureDataset, normalize_split_flag
+from data_provider.dataset import (
+    DatasetMetadata,
+    FeatureDataset,
+    HolmesTAFDataset,
+    normalize_split_flag,
+)
 
 
 class FeatureDatasetProtocol(Protocol):
@@ -39,9 +44,10 @@ class FeatureDatasetProtocol(Protocol):
     def close(self) -> None: ...
 
 
-# 数据集类型注册表（单一事实来源，供 CLI `--data` 与 `FeatureDataBundle` 共享；后续按需追加如 HolmesTAF）
+# 按张量布局注册的只读数据集表（单一事实来源，供 CLI `--data` 与 `FeatureDataBundle` 共享，模型无关）
 DATASET_REGISTRY: dict[str, type[FeatureDatasetProtocol]] = {
     "MTAF": FeatureDataset,
+    "HolmesTAF": HolmesTAFDataset,
 }
 
 

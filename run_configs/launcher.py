@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import itertools
 from pathlib import Path
 import shlex
@@ -16,11 +16,43 @@ import sys
 from typing import TypeAlias
 
 from util.cli import str2bool
+from util.paths import resolve_project_paths
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 ParamValue: TypeAlias = str | Sequence[str]
 CommandRunner: TypeAlias = Callable[[list[str], Path], object]
+
+
+@dataclass(frozen=True)
+class LaunchStageSpec:
+    """多阶段批量启动器中的单个顺序阶段规格（如预训练 -> 微调）。
+
+    使用时机：
+        当单一模型需要多阶段训练配方（如 STMWF 两阶段预训练/微调）时，在 `ModelLaunchSpec.stages`
+        中顺序声明多个 `LaunchStageSpec`，由启动器在外部通过 `--pretrained_model` 自动串联，
+        无需向核心单阶段 `engine/train_loop.py` 注入任何单模型特例（ADR-0004）。
+
+    参数：
+        name (str): 阶段标识名（非空，默认同时作为实验 `description` 后缀）。
+        args (Mapping[str, str]): 本阶段覆盖 `base_args` 的 `run.py` 参数映射。
+        model_args (Mapping[str, str]): 本阶段覆盖或追加的 `--model_arg` 键值映射。
+        chain_from_previous (bool): 是否自动将上一阶段的确定性 `RunWorkspace.checkpoint_path`
+            通过 `--pretrained_model` 注入本阶段命令，默认 `False`（首阶段禁止设为 `True`）。
+        description_suffix (str | None): 可选自定义描述后缀；`None` 时默认使用 `name`，
+            传入空字符串 `""` 时不追加后缀。
+    """
+
+    name: str
+    args: Mapping[str, str] = field(default_factory=dict)
+    model_args: Mapping[str, str] = field(default_factory=dict)
+    chain_from_previous: bool = False
+    description_suffix: str | None = None
+
+    def __post_init__(self) -> None:
+        """校验阶段名称非空。"""
+        if not self.name or not self.name.strip():
+            raise ValueError("LaunchStageSpec.name must be a non-empty string.")
 
 
 @dataclass(frozen=True)
@@ -38,6 +70,9 @@ class ModelLaunchSpec:
         suites (Mapping[str, Sequence[str]]): 预设数据集套件映射（套件名 → `dataset_id` 序列）。
         default_suite (str): 未指定 `--suite` 和 `--datasets` 时默认选用的套件名。
         default_description (str): 未指定 `--description` 时的默认实验描述前缀。
+        model_args (Mapping[str, ParamValue]): 可选模型专属 `--model_arg KEY=VALUE` 字典，
+            同样支持列表值自动笛卡尔积扫参。
+        stages (Sequence[LaunchStageSpec]): 可选顺序多阶段配置；为空时按单阶段执行。
     """
 
     name: str
@@ -45,15 +80,22 @@ class ModelLaunchSpec:
     suites: Mapping[str, Sequence[str]]
     default_suite: str
     default_description: str
+    model_args: Mapping[str, ParamValue] = field(default_factory=dict)
+    stages: Sequence[LaunchStageSpec] = ()
 
     def __post_init__(self) -> None:
-        """校验套件配置非空且默认套件存在。"""
+        """校验套件配置非空、默认套件存在，且多阶段首阶段不依赖前置阶段权重。"""
         if not self.suites:
             raise ValueError(f"ModelLaunchSpec({self.name!r}) must define at least one suite.")
         if self.default_suite not in self.suites:
             raise ValueError(
                 f"default_suite {self.default_suite!r} not found in suites "
                 f"{tuple(self.suites.keys())!r}."
+            )
+        if self.stages and self.stages[0].chain_from_previous:
+            raise ValueError(
+                f"ModelLaunchSpec({self.name!r}): first stage {self.stages[0].name!r} "
+                "cannot set chain_from_previous=True."
             )
 
 
@@ -95,49 +137,63 @@ def _split_passthrough_argv(argv: Sequence[str] | None) -> tuple[list[str], list
 
 def _expand_inline_grid(
     base_args: Mapping[str, ParamValue],
-) -> list[tuple[str, dict[str, str]]]:
-    """将模型基础参数字典中的列表项按笛卡尔积展开为 `(description_suffix, params)` 列表。
+    model_args: Mapping[str, ParamValue] | None = None,
+) -> list[tuple[str, dict[str, str], dict[str, str]]]:
+    """将 `base_args` 与 `model_args` 中的列表项按笛卡尔积展开为 `(tag, args, model_args)` 列表。
 
     使用时机：
-        `run_model_launcher` 构建任务列表前调用。人类手动扫参时直接在 `base_args`
-        中把任意参数写成列表；若全部参数均为单值字符串，则退化为 `[("", fixed_params)]`。
+        `run_model_launcher` 构建任务列表前调用。人类手动扫参时直接在 `base_args` 或
+        `model_args` 中把任意参数写成列表；若全部参数均为单值字符串，则退化为单组配置。
 
     参数：
-        base_args (Mapping[str, ParamValue]): 模型基础参数字典，值可为单值字符串或非空字符串序列。
+        base_args (Mapping[str, ParamValue]): 通用 `run.py` 参数字典，值可为单值字符串或非空字符串序列。
+        model_args (Mapping[str, ParamValue] | None): 可选 `--model_arg` 参数字典，同样支持列表扫参。
 
     返回：
-        list[tuple[str, dict[str, str]]]: 每项为 `(唯一扫参后缀, 展开后的纯字符串参数字典)`；
+        list[tuple[str, dict[str, str], dict[str, str]]]: 每项为
+            `(唯一扫参后缀, 展开后的通用参数字典, 展开后的 model_args 字典)`；
             若任一扫参列表为空则抛出 `ValueError`。
     """
-    fixed_params: dict[str, str] = {}
-    sweep_axes: dict[str, list[str]] = {}
+    fixed_args: dict[str, str] = {}
+    fixed_model_args: dict[str, str] = {}
+    sweep_axes: list[tuple[str, str, list[str]]] = []
 
-    for key, value in base_args.items():
-        if isinstance(value, str):
-            fixed_params[key] = value
-        else:
-            candidates = [str(item) for item in value]
-            if not candidates:
-                raise ValueError(f"Sweep list for {key!r} must not be empty.")
-            sweep_axes[key] = candidates
+    for kind, source, fixed_target in (
+        ("arg", base_args, fixed_args),
+        ("model_arg", {} if model_args is None else model_args, fixed_model_args),
+    ):
+        for key, value in source.items():
+            if isinstance(value, str):
+                fixed_target[key] = value
+            else:
+                candidates = [str(item) for item in value]
+                if not candidates:
+                    raise ValueError(f"Sweep list for {key!r} must not be empty.")
+                sweep_axes.append((kind, key, candidates))
 
     if not sweep_axes:
-        return [("", fixed_params)]
+        return [("", fixed_args, fixed_model_args)]
 
-    axis_keys = list(sweep_axes.keys())
-    expanded: list[tuple[str, dict[str, str]]] = []
-    for combo in itertools.product(*(sweep_axes[key] for key in axis_keys)):
-        combo_overrides = dict(zip(axis_keys, combo))
-        merged = {**fixed_params, **combo_overrides}
-        # 仅将参与扫参的维度拼入 description 后缀，确保不同超参组合拥有独立实验目录
-        tag = "_".join(f"{key}{val.replace('/', '-')}" for key, val in combo_overrides.items())
-        expanded.append((tag, merged))
+    expanded: list[tuple[str, dict[str, str], dict[str, str]]] = []
+    for combo in itertools.product(*(axis[2] for axis in sweep_axes)):
+        merged_args = dict(fixed_args)
+        merged_model_args = dict(fixed_model_args)
+        tag_parts: list[str] = []
+        for (kind, key, _), val in zip(sweep_axes, combo):
+            if kind == "arg":
+                merged_args[key] = val
+            else:
+                merged_model_args[key] = val
+            # 仅将参与扫参的维度拼入 description 后缀，确保不同超参组合拥有独立实验目录
+            tag_parts.append(f"{key}{val.replace('/', '-').replace(',', '-')}")
+        expanded.append(("_".join(tag_parts), merged_args, merged_model_args))
     return expanded
 
 
 def _build_run_argv(
     *,
     base_params: Mapping[str, str],
+    model_args: Mapping[str, str],
     dataset_id: str,
     description: str,
     is_training: bool,
@@ -146,22 +202,25 @@ def _build_run_argv(
     checkpoint_root: str | None,
     output_root: str | None,
     extra_run_argv: Sequence[str],
+    pretrained_model: str | None = None,
 ) -> list[str]:
     """为单个实验任务拼装传给 `run.py` 的完整参数列表。
 
     使用时机：
-        `run_model_launcher` 遍历每个 `(dataset_id, grid_combo)` 组合时调用。
+        `run_model_launcher` 遍历每个 `(dataset_id, grid_combo, stage)` 组合时调用。
 
     参数：
-        base_params (Mapping[str, str]): 已展开的单组纯字符串模型基础参数。
+        base_params (Mapping[str, str]): 已展开的单组纯字符串通用参数（可含阶段覆盖）。
+        model_args (Mapping[str, str]): 已展开的模型专属 `--model_arg` 键值字典。
         dataset_id (str): 目标数据集标识目录名。
-        description (str): 含可选扫参后缀的实验描述标签。
-        is_training (bool): True 表示训练+测试，False 表示纯评估。
+        description (str): 含可选扫参/阶段后缀的实验描述标签。
+        is_training (bool): True 表示训练+测试，False 表示纯评估（若 `base_params` 未显式覆盖）。
         device (str): 运行设备标识（如 `'cuda'` 或 `'cpu'`）。
         data_root (str | None): 可选数据集根目录覆盖值。
         checkpoint_root (str | None): 可选权重根目录覆盖值。
         output_root (str | None): 可选输出根目录覆盖值。
         extra_run_argv (Sequence[str]): 通过 `--` 透传给 `run.py` 的附加参数列表。
+        pretrained_model (str | None): 可选由前置阶段串联注入的外部预训练权重路径。
 
     返回：
         list[str]: 不含 `python` 与 `run.py` 前缀的命令行参数列表。
@@ -177,13 +236,46 @@ def _build_run_argv(
         params["checkpoint_root"] = checkpoint_root
     if output_root:
         params["output_root"] = output_root
+    if pretrained_model is not None:
+        params["pretrained_model"] = pretrained_model
 
     argv: list[str] = []
     for key, value in params.items():
         argv.extend((f"--{key}", str(value)))
+    for key, value in sorted(model_args.items()):
+        argv.extend(("--model_arg", f"{key}={value}"))
     # 透传参数附在末尾，按 argparse 规则可自然覆盖同名基础参数而不污染 description
     argv.extend(extra_run_argv)
     return argv
+
+
+def _derive_stage_checkpoint_path(stage_run_argv: Sequence[str]) -> Path:
+    """复用 `run.build_parser()` 与 `RunWorkspace.from_params()` 确定性推导阶段权重路径。
+
+    使用时机：
+        多阶段启动器在执行（或 `--dry-run` 演练）完上一阶段后，为下一个设置了
+        `chain_from_previous=True` 的阶段计算 `--pretrained_model` 路径。
+
+    参数：
+        stage_run_argv (Sequence[str]): 上一阶段传给 `run.py` 的完整参数列表。
+
+    返回：
+        Path: 上一阶段工作区的确定性 `checkpoint.pth` 路径；若 `itr != 1` 则抛出 `ValueError`。
+    """
+    import run as cli_run
+
+    parsed = cli_run.build_parser().parse_args(list(stage_run_argv))
+    if parsed.itr != 1:
+        raise ValueError(
+            f"Multi-stage launcher chaining requires itr=1, got itr={parsed.itr}."
+        )
+    paths = resolve_project_paths(
+        data_root=parsed.data_root,
+        checkpoint_root=parsed.checkpoint_root,
+        output_root=parsed.output_root,
+    )
+    workspace = cli_run.build_workspace(parsed, paths, itr_idx=parsed.itr_start)
+    return workspace.checkpoint_path
 
 
 def run_model_launcher(
@@ -241,32 +333,54 @@ def run_model_launcher(
     args = parser.parse_args(launcher_argv)
 
     datasets = tuple(args.datasets) if args.datasets else tuple(spec.suites[args.suite])
-    grid_runs = _expand_inline_grid(spec.base_args)
-    total_runs = len(datasets) * len(grid_runs)
+    grid_runs = _expand_inline_grid(spec.base_args, spec.model_args)
+    stages: tuple[LaunchStageSpec | None, ...] = tuple(spec.stages) if spec.stages else (None,)
+    total_runs = len(datasets) * len(grid_runs) * len(stages)
     run_script = str(PROJECT_ROOT / "run.py")
     active_runner = _default_runner if runner is None else runner
 
     run_index = 0
     for dataset_id in datasets:
-        for grid_tag, resolved_params in grid_runs:
-            run_index += 1
-            desc = f"{args.description}_{grid_tag}" if grid_tag else args.description
-            run_argv = _build_run_argv(
-                base_params=resolved_params,
-                dataset_id=dataset_id,
-                description=desc,
-                is_training=args.is_training,
-                device=args.device,
-                data_root=args.data_root,
-                checkpoint_root=args.checkpoint_root,
-                output_root=args.output_root,
-                extra_run_argv=extra_run_argv,
-            )
-            cmd = [sys.executable, run_script, *run_argv]
-            cmd_str = " ".join(shlex.quote(part) for part in cmd)
-            print(f"[{run_index}/{total_runs}] {dataset_id} ({desc})")
-            print(f"  {cmd_str}")
-            if not args.dry_run:
-                active_runner(cmd, PROJECT_ROOT)
+        for grid_tag, resolved_params, resolved_model_args in grid_runs:
+            base_desc = f"{args.description}_{grid_tag}" if grid_tag else args.description
+            prev_stage_argv: list[str] | None = None
+            for stage in stages:
+                run_index += 1
+                if stage is None:
+                    stage_params = resolved_params
+                    stage_model_args = resolved_model_args
+                    desc = base_desc
+                    chained_ckpt: str | None = None
+                else:
+                    stage_params = {**resolved_params, **stage.args}
+                    stage_model_args = {**resolved_model_args, **stage.model_args}
+                    suffix = stage.name if stage.description_suffix is None else stage.description_suffix
+                    desc = f"{base_desc}_{suffix}" if suffix else base_desc
+                    chained_ckpt = (
+                        str(_derive_stage_checkpoint_path(prev_stage_argv))
+                        if stage.chain_from_previous and prev_stage_argv is not None
+                        else None
+                    )
+
+                run_argv = _build_run_argv(
+                    base_params=stage_params,
+                    model_args=stage_model_args,
+                    dataset_id=dataset_id,
+                    description=desc,
+                    is_training=args.is_training,
+                    device=args.device,
+                    data_root=args.data_root,
+                    checkpoint_root=args.checkpoint_root,
+                    output_root=args.output_root,
+                    extra_run_argv=extra_run_argv,
+                    pretrained_model=chained_ckpt,
+                )
+                prev_stage_argv = run_argv
+                cmd = [sys.executable, run_script, *run_argv]
+                cmd_str = " ".join(shlex.quote(part) for part in cmd)
+                print(f"[{run_index}/{total_runs}] {dataset_id} ({desc})")
+                print(f"  {cmd_str}")
+                if not args.dry_run:
+                    active_runner(cmd, PROJECT_ROOT)
 
     return 0

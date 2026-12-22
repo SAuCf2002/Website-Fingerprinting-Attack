@@ -71,7 +71,6 @@ class Engine:
                 self.model,
                 num_tabs=self.metadata.num_tabs,
                 label_smoothing=0.0 if train_cfg is None else train_cfg.label_smoothing,
-                prefix_mask_mode="padding" if train_cfg is None else train_cfg.prefix_mask_mode,
             )
             self._loop_ctx = LoopContext(
                 model=self.model,

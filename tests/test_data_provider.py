@@ -9,7 +9,13 @@ import pytest
 import torch
 
 from conftest import write_h5_split as _write_h5_split
-from data_provider import DatasetMetadata, FeatureDataBundle, FeatureDataset, unpack_batch
+from data_provider import (
+    DATASET_REGISTRY,
+    DatasetMetadata,
+    FeatureDataBundle,
+    FeatureDataset,
+    unpack_batch,
+)
 
 
 def test_h5_single_label_metadata_and_read_only(tmp_path: Path) -> None:
@@ -32,6 +38,7 @@ def test_h5_single_label_metadata_and_read_only(tmp_path: Path) -> None:
         assert meta.num_channels == 2
         assert meta.num_samples == 6
         assert meta.is_multitab is False
+        assert meta.feature_shape == (16, 2)
 
         sample_x, sample_y, mask = dataset[1]
         assert sample_x.shape == (16, 2)
@@ -207,3 +214,89 @@ def test_single_label_column_vector_shape_is_supported(tmp_path: Path) -> None:
         _, label, _ = dataset[1]
         assert label.ndim == 0
         assert label.item() == 2
+
+
+@pytest.mark.parametrize(
+    ("data_type", "sample_shape", "expected_seq_len", "expected_channels"),
+    [
+        ("MTAF", (16, 2), 16, 2),
+        ("HolmesTAF", (3, 2, 16), 16, 3),
+    ],
+)
+def test_nd_layout_adapters_metadata_mask_eval_train_loader_and_build_model_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    data_type: str,
+    sample_shape: tuple[int, ...],
+    expected_seq_len: int,
+    expected_channels: int,
+) -> None:
+    """参数化验证 MTAF(3D) 与 HolmesTAF(4D) 布局元数据、last_indexs 掩码、不丢尾批与 feature_shape 注入。"""
+    import torch.nn as nn
+
+    import engine.config as engine_config
+
+    X = np.arange(5 * int(np.prod(sample_shape)), dtype=np.float32).reshape((5, *sample_shape))
+    y = np.array([0, 1, 2, 0, 1], dtype=np.int64)
+    last_indexs = np.array([0, 3, 15, 7, 10], dtype=np.int64)
+    for split in ("TRAIN", "VALID", "TEST"):
+        _write_h5_split(tmp_path / f"{split}.h5", X, y, last_indexs)
+
+    assert data_type in DATASET_REGISTRY
+    with FeatureDataBundle(
+        root_path=tmp_path,
+        data_type=data_type,
+        batch_size=2,
+        num_workers=0,
+        pin_memory=False,
+        include_train=False,
+    ) as bundle:
+        meta = bundle.metadata
+        assert meta.feature_shape == sample_shape
+        assert meta.seq_len == expected_seq_len
+        assert meta.num_channels == expected_channels
+        assert meta.num_class == 3
+
+        # 验证单样本形状与 last_indexs 掩码对齐
+        eval_train_loader = bundle.get_or_open_eval_train_loader()
+        batches = list(eval_train_loader)
+        assert sum(batch[0].shape[0] for batch in batches) == 5
+        bx, _by, bmask = unpack_batch(torch.device("cpu"), batches[0])
+        assert tuple(bx.shape) == (2, *sample_shape)
+        assert bmask.shape == (2, expected_seq_len)
+        assert bmask[0].sum().item() == 1
+        assert bmask[1].sum().item() == 4
+
+        # 验证 build_model 自动向声明 feature_shape 的模型注入该元数据字段
+        class _FeatureShapeAwareModel(nn.Module):
+            def __init__(self, num_class: int, feature_shape: tuple[int, ...]) -> None:
+                super().__init__()
+                self.num_class = num_class
+                self.feature_shape = feature_shape
+                self.dummy = nn.Linear(1, num_class)
+
+        monkeypatch.setattr(engine_config, "get_model_class", lambda _name: _FeatureShapeAwareModel)
+        built = engine_config.build_model("FakeND", meta)
+        assert built.feature_shape == sample_shape
+        assert built.num_class == 3
+
+
+def test_nd_layout_dimension_mismatch_and_invalid_last_indexs_fail_fast(tmp_path: Path) -> None:
+    """验证张量维度与注册布局不匹配或 last_indexs 越界时快速报错并释放 HDF5 文件句柄。"""
+    X_3d = np.zeros((3, 12, 2), dtype=np.float32)
+    y = np.array([0, 1, 2], dtype=np.int64)
+    h5_3d = tmp_path / "TRAIN.h5"
+    _write_h5_split(h5_3d, X_3d, y)
+
+    with pytest.raises(ValueError, match="4D"):
+        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TRAIN")
+    # 句柄已正确关闭，删除文件不会在 Windows 下触发 PermissionError
+    h5_3d.unlink()
+
+    # last_indexs 越界（>= seq_len 或 < 0）均快速报错并释放句柄
+    X_4d = np.zeros((3, 3, 2, 10), dtype=np.float32)
+    h5_bad = tmp_path / "TEST.h5"
+    _write_h5_split(h5_bad, X_4d, y, last_indexs=np.array([0, 10, 5], dtype=np.int64))
+    with pytest.raises(ValueError, match="last_indexs"):
+        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TEST")
+    h5_bad.unlink()
