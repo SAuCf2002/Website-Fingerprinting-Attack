@@ -187,6 +187,19 @@ class CausalCNN(nn.Module):
         self._pool2_buf = []
 
     def _init_step_cache(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> None:
+        """按批次与设备初始化 4 层因果卷积的左侧定长零缓存。
+
+        使用时机：
+            内部辅助方法，由 `step()` 在首列到达时调用。
+
+        参数：
+            batch_size (int): 当前批次大小。
+            device (torch.device): 缓存张量设备。
+            dtype (torch.dtype): 缓存张量数据类型。
+
+        返回：
+            None
+        """
         k1 = self.ks - 1
         in_ch = self.conv1.in_channels
         self._conv_caches = [
@@ -202,6 +215,21 @@ class CausalCNN(nn.Module):
         bn: nn.BatchNorm1d,
         relu: nn.ReLU,
     ) -> torch.Tensor:
+        """对单层因果 Conv1d + BN + ReLU 执行单步滑窗卷积并原地更新对应缓存槽位。
+
+        使用时机：
+            内部辅助方法，由 `step()` 逐层调用。
+
+        参数：
+            x_t (torch.Tensor): 当前步输入，形状 `(B, C)`。
+            idx (int): 该层在 `self._conv_caches` 中的索引（0~3）。
+            conv (nn.Conv1d): 目标 1D 卷积层。
+            bn (nn.BatchNorm1d): 对应批归一化层。
+            relu (nn.ReLU): 对应激活层。
+
+        返回：
+            torch.Tensor: 当前步激活输出，形状 `(B, C_out)`。
+        """
         assert self._conv_caches is not None
         window = torch.cat([self._conv_caches[idx], x_t.unsqueeze(-1)], dim=-1)
         self._conv_caches[idx] = window[:, :, 1:]

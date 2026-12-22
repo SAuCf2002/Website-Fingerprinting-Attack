@@ -79,7 +79,7 @@ class CausalCNN(nn.Module):
     """Stem 内部四层 k=5 因果卷积 + 两次最大池化（x4 后 x2）。
 
     使用时机：
-        由 `CountStem` 实例化并将 `bn1..4` 替换为 `ChannelLayerNorm1d`。
+        由 `CountStem` 直接实例化，内部使用 `ChannelLayerNorm1d`。
     """
 
     def __init__(

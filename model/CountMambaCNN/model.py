@@ -368,6 +368,7 @@ class Model(nn.Module):
         labels: torch.Tensor,
         *,
         padding_mask: torch.Tensor,
+        label_smoothing: float | None = None,
     ) -> torch.Tensor:
         """计算 CountMambaCNN 训练损失：直接将 `feature_mask_MC` 传入通用 K50 损失。
 
@@ -378,10 +379,12 @@ class Model(nn.Module):
             outputs (torch.Tensor): 前向输出 logits，`(B, L_out, C)` 或 `(B, C)`。
             labels (torch.Tensor): 真实单标签 `(B,)` 或 `(B, 1)`。
             padding_mask (torch.Tensor): 输入级布尔有效掩码 `(B, L_in)`。
+            label_smoothing (float | None): 可选外部标签平滑覆盖值；为 None 时使用构造默认值。
 
         返回：
             torch.Tensor: 可反向传播的标量训练损失。
         """
+        smoothing = self.label_smoothing if label_smoothing is None else float(label_smoothing)
         if outputs.ndim == 3:
             valid_mask = self.feature_mask_MC(padding_mask, outputs.shape[1])
             return compute_masked_prefix_loss(
@@ -390,10 +393,10 @@ class Model(nn.Module):
                 valid_mask,
                 num_samples=PREFIX_SUPERVISION_SAMPLES,
                 num_tabs=1,
-                label_smoothing=self.label_smoothing,
+                label_smoothing=smoothing,
             )
         target = labels.to(outputs.device).long().reshape(-1)
-        return F.cross_entropy(outputs.float(), target, label_smoothing=self.label_smoothing)
+        return F.cross_entropy(outputs.float(), target, label_smoothing=smoothing)
 
     def reset_step_cache(self) -> None:
         """清空默认流式推理状态缓存。"""

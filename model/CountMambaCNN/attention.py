@@ -68,6 +68,18 @@ class ChannelAttention(nn.Module):
         self.w2 = GroupedChannelMix(channels, groups)
 
     def _descriptor(self, pool: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        """经自适应池化与 ReLU 汇总生成通道描述符向量。
+
+        使用时机：
+            内部辅助方法，由 `ChannelAttention.forward` 调用。
+
+        参数：
+            pool (nn.Module): 自适应平均或最大池化层。
+            x (torch.Tensor): 输入特征 `(B, C, L)`。
+
+        返回：
+            torch.Tensor: 通道描述符 `(B, C)`。
+        """
         s = pool(x)
         if self.k is not None:
             return F.relu(s).sum(dim=-1)
@@ -110,56 +122,6 @@ class CrossChannelAttention(nn.Module):
         y_cnn = torch.einsum("bxy,byl->bxl", w_cnn, x_mamba) + x_cnn
         y_mamba = torch.einsum("bxy,bxl->byl", w_mamba, x_cnn) + x_mamba
         return y_cnn, y_mamba
-
-
-def prefix_pool(x: torch.Tensor, k: int | None) -> tuple[torch.Tensor, torch.Tensor]:
-    """逐前缀计算与 `AdaptivePool(x[..., :t+1], k)` 等价的均值与最大值描述符。
-
-    使用时机：
-        供 `CausalChannelAttention.forward` 在因果模式下使用。
-
-    参数：
-        x (torch.Tensor): 输入特征 `(B, C, L)`。
-        k (int | None): 池化 bin 数。
-
-    返回：
-        tuple[torch.Tensor, torch.Tensor]: `(avg, maximum)` 逐前缀描述符二元组。
-    """
-    values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
-    length = values.shape[-1]
-    n = torch.arange(1, length + 1, device=values.device)
-    sums = F.pad(values.cumsum(-1), (1, 0))
-    if k is None:
-        maxima = values.detach().cummax(-1).values
-        first = torch.where(
-            values.detach() > F.pad(maxima[..., :-1], (1, 0), value=-float("inf")),
-            n - 1,
-            0,
-        ).cummax(-1).values
-        return sums[..., 1:] / n, values.gather(-1, first)
-
-    max_width = (length + k - 1) // k + 1
-    levels = [values]
-    span = 1
-    while 2 * span <= min(length, max_width):
-        left = levels[-1][..., :-span]
-        right = levels[-1][..., span:]
-        levels.append(torch.where(left >= right, left, right))
-        span *= 2
-    table = torch.cat([F.pad(v, (0, length - v.shape[-1])) for v in levels], dim=-1)
-    avg = torch.zeros_like(values)
-    maximum = torch.zeros_like(values)
-    for i in range(k):
-        start = i * n // k
-        end = ((i + 1) * n + k - 1) // k
-        width = end - start
-        level = width.log2().long()
-        block = 2**level
-        left = table.index_select(-1, level * length + start)
-        right = table.index_select(-1, level * length + end - block)
-        avg = avg + F.relu((sums.index_select(-1, end) - sums.index_select(-1, start)) / width)
-        maximum = maximum + F.relu(torch.where(left >= right, left, right))
-    return avg, maximum
 
 
 class PrefixOneChannelAttention(ChannelAttention):
@@ -241,6 +203,20 @@ class PrefixOneCrossChannelAttention(nn.Module):
         d_cnn: torch.Tensor,
         d_mamba: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """根据双向前缀描述符在当前时间块内计算交叉通道亲和力并执行残差融合。
+
+        使用时机：
+            内部辅助方法，由 `PrefixOneCrossChannelAttention.forward` 与 `step()` 共用。
+
+        参数：
+            x_cnn (torch.Tensor): CNN 分支片段，形状 `(B, C, T)`。
+            x_mamba (torch.Tensor): Mamba 分支片段，形状 `(B, C, T)`。
+            d_cnn (torch.Tensor): CNN 通道描述符，形状 `(B, C, T)`。
+            d_mamba (torch.Tensor): Mamba 通道描述符，形状 `(B, C, T)`。
+
+        返回：
+            tuple[torch.Tensor, torch.Tensor]: 融合后的 `(y_cnn, y_mamba)` 二元组，形状均为 `(B, C, T)`。
+        """
         cnn = x_cnn.transpose(1, 2)
         mamba = x_mamba.transpose(1, 2)
         affinity = d_cnn.transpose(1, 2).unsqueeze(-1) * d_mamba.transpose(1, 2).unsqueeze(-2)

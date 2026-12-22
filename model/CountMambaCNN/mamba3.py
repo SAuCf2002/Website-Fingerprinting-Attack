@@ -13,8 +13,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def _import_mamba3_ops() -> tuple[Any, Any, Any | None]:
-    """延迟导入 Mamba3 所需的 `RMSNormGated`、`mamba3_siso_combined` 与可选 MIMO 内核。
+def _import_mamba3_ops() -> tuple[Any, Any]:
+    """延迟导入 Mamba3 SISO 所需的 `RMSNormGated` 与 `mamba3_siso_combined`。
 
     使用时机：
         仅在真正实例化或前向调用 `Mamba3` 时触发，避免阻塞无 GPU 环境导入。
@@ -23,7 +23,7 @@ def _import_mamba3_ops() -> tuple[Any, Any, Any | None]:
         无
 
     返回：
-        tuple[Any, Any, Any | None]: `(RMSNormGated, mamba3_siso_combined, mamba3_mimo_combined)`。
+        tuple[Any, Any]: `(RMSNormGated, mamba3_siso_combined)` 二元组。
     """
     try:
         from mamba_ssm.ops.triton.layernorm_gated import RMSNorm as RMSNormGated
@@ -33,12 +33,7 @@ def _import_mamba3_ops() -> tuple[Any, Any, Any | None]:
             "CountMambaCNN requires 'mamba_ssm' and 'triton' (Mamba3 SISO kernels) "
             "to instantiate or run Mamba3 on CUDA."
         ) from exc
-
-    try:
-        from mamba_ssm.ops.tilelang.mamba3.mamba3_mimo import mamba3_mimo as mamba3_mimo_combined
-    except ImportError:
-        mamba3_mimo_combined = None
-    return RMSNormGated, mamba3_siso_combined, mamba3_mimo_combined
+    return RMSNormGated, mamba3_siso_combined
 
 
 class Mamba3(nn.Module):
@@ -95,7 +90,7 @@ class Mamba3(nn.Module):
         """
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
-        rms_norm_gated, _, mamba3_mimo_combined = _import_mamba3_ops()
+        rms_norm_gated, _ = _import_mamba3_ops()
 
         self.d_model = d_model
         self.d_state = d_state
@@ -104,11 +99,10 @@ class Mamba3(nn.Module):
         self.chunk_size = chunk_size
         self.A_floor = A_floor
         self.is_outproj_norm = is_outproj_norm
-        self.is_mimo = is_mimo
-        self.mimo_rank = mimo_rank if is_mimo else 1
-
-        if self.is_mimo and mamba3_mimo_combined is None:
-            raise ImportError("Mamba3 MIMO mode requires TileLang kernels.")
+        if is_mimo:
+            raise ValueError("CountMambaCNN Mamba3 only supports SISO mode (is_mimo=False).")
+        self.is_mimo = False
+        self.mimo_rank = 1
 
         self.d_inner = int(self.expand * self.d_model)
         if self.d_inner % self.headdim != 0:
@@ -154,20 +148,6 @@ class Mamba3(nn.Module):
 
         self.B_norm = rms_norm_gated(self.d_state, eps=1e-5, **factory_kwargs)
         self.C_norm = rms_norm_gated(self.d_state, eps=1e-5, **factory_kwargs)
-
-        if self.is_mimo:
-            self.mimo_x = nn.Parameter(
-                torch.ones(self.nheads, self.mimo_rank, self.headdim, device=device) / self.mimo_rank,
-                requires_grad=True,
-            )
-            self.mimo_z = nn.Parameter(
-                torch.ones(self.nheads, self.mimo_rank, self.headdim, device=device),
-                requires_grad=True,
-            )
-            self.mimo_o = nn.Parameter(
-                torch.ones(self.nheads, self.mimo_rank, self.headdim, device=device) / self.mimo_rank,
-                requires_grad=True,
-            )
 
         if use_D:
             self.D = nn.Parameter(torch.ones(self.nheads, device=device))
@@ -224,6 +204,32 @@ class Mamba3(nn.Module):
         c_mat = self.C_norm(c_mat)
         return z, x, b_mat, c_mat, adt, dt, trap, angles
 
+    def _finalize_output(
+        self,
+        y: torch.Tensor,
+        z: torch.Tensor,
+        target_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """展平多头输出，按需应用门控 RMSNorm，并投影回 `d_model`。
+
+        使用时机：
+            内部辅助方法，由 `forward()` 与 `step()` 共用。
+
+        参数：
+            y (torch.Tensor): SISO 核输出 `(B, L, nheads, headdim)`。
+            z (torch.Tensor): 门控张量 `(B, L, nheads, headdim)`。
+            target_dtype (torch.dtype): 投影前目标数据类型。
+
+        返回：
+            tuple[torch.Tensor, torch.Tensor]: `(out, ssm_y)` 二元组。
+        """
+        batch, length = y.shape[0], y.shape[1]
+        y_flat = y.reshape(batch, length, self.d_inner)
+        if self.is_outproj_norm:
+            y_flat = self.norm(y_flat, z.reshape(batch, length, self.d_inner))
+        ssm_y = y_flat.to(target_dtype)
+        return self.out_proj(ssm_y), ssm_y
+
     def forward(self, u: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """执行整段 Mamba3 SISO 扫描：`(B, L, d_model) -> (out, ssm_y)`。
 
@@ -236,7 +242,7 @@ class Mamba3(nn.Module):
         返回：
             tuple[torch.Tensor, torch.Tensor]: `(out, ssm_y)` 二元组，形状均为 `(B, L, d_model)` / `(B, L, d_inner)`。
         """
-        _, siso_fn, _ = _import_mamba3_ops()
+        _, siso_fn = _import_mamba3_ops()
         z, x, b_mat, c_mat, adt, dt, trap, angles = self._project_inputs(u)
 
         y = siso_fn(
@@ -253,12 +259,7 @@ class Mamba3(nn.Module):
             Z=z if not self.is_outproj_norm else None,
             chunk_size=self.chunk_size,
         )
-        batch, length = y.shape[0], y.shape[1]
-        y = y.reshape(batch, length, self.d_inner)
-        if self.is_outproj_norm:
-            y = self.norm(y, z.reshape(batch, length, self.d_inner))
-        ssm_y = y.to(x.dtype)
-        return self.out_proj(ssm_y), ssm_y
+        return self._finalize_output(y, z, x.dtype)
 
     def allocate_step_cache(
         self,
@@ -295,7 +296,7 @@ class Mamba3(nn.Module):
         states: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
         """执行单步 Mamba3 SISO 递推并更新四个持久状态张量。"""
-        _, siso_fn, _ = _import_mamba3_ops()
+        _, siso_fn = _import_mamba3_ops()
         angle_dt_state, ssm_state, k_state, v_state = states
         z, x, b_mat, c_mat, adt, dt, trap, angles = self._project_inputs(u_t.unsqueeze(1))
 
@@ -315,9 +316,5 @@ class Mamba3(nn.Module):
             Input_States=(angle_dt_state, ssm_state, k_state.squeeze(1), v_state),
             return_final_states=True,
         )
-        batch, length = y.shape[0], y.shape[1]
-        y = y.reshape(batch, length, self.d_inner)
-        if self.is_outproj_norm:
-            y = self.norm(y, z.reshape(batch, length, self.d_inner))
-        out = self.out_proj(y.to(x.dtype)).squeeze(1)
-        return out, (last_angle, last_state, last_k.unsqueeze(1), last_v)
+        out, _ = self._finalize_output(y, z, x.dtype)
+        return out.squeeze(1), (last_angle, last_state, last_k.unsqueeze(1), last_v)

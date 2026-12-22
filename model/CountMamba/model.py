@@ -186,6 +186,17 @@ class Model(nn.Module):
 
     @staticmethod
     def _init_layer(module: nn.Module) -> None:
+        """对线性层执行 Xavier 均匀初始化，对 LayerNorm 执行 1/0 初始化。
+
+        使用时机：
+            由 `_init_weights` 通过 `self.apply(...)` 遍历全部子模块调用。
+
+        参数：
+            module (nn.Module): 待初始化的单个子模块。
+
+        返回：
+            None
+        """
         if isinstance(module, nn.Linear):
             nn.init.xavier_uniform_(module.weight)
             if module.bias is not None:
@@ -262,6 +273,7 @@ class Model(nn.Module):
         labels: torch.Tensor,
         *,
         padding_mask: torch.Tensor,
+        label_smoothing: float | None = None,
     ) -> torch.Tensor:
         """计算 CountMamba 训练损失：3D 序列输出自动复用通用 K50 有效掩码前缀损失。
 
@@ -272,10 +284,12 @@ class Model(nn.Module):
             outputs (torch.Tensor): 模型训练前向输出，`(B, L_out, C)` 或 `(B, C)`。
             labels (torch.Tensor): 真实标签；单标签 `(B,)` / `(B, 1)`，多标签 `(B, C)`。
             padding_mask (torch.Tensor): 输入级布尔有效掩码 `(B, L_in)`。
+            label_smoothing (float | None): 可选外部标签平滑覆盖值；为 None 时使用构造默认值。
 
         返回：
             torch.Tensor: 可反向传播的标量训练损失张量。
         """
+        smoothing = self.label_smoothing if label_smoothing is None else float(label_smoothing)
         if outputs.ndim == 3:
             valid_mask = downsample_padding_mask(padding_mask, outputs.shape[1])
             return compute_masked_prefix_loss(
@@ -284,7 +298,7 @@ class Model(nn.Module):
                 valid_mask,
                 num_samples=PREFIX_SUPERVISION_SAMPLES,
                 num_tabs=self.num_tabs,
-                label_smoothing=self.label_smoothing,
+                label_smoothing=smoothing,
             )
 
         is_multitab = self.num_tabs > 1
@@ -292,12 +306,12 @@ class Model(nn.Module):
             labels,
             device=outputs.device,
             is_multitab=is_multitab,
-            label_smoothing=self.label_smoothing,
+            label_smoothing=smoothing,
         )
         logits = outputs.float()
         if is_multitab:
             return F.multilabel_soft_margin_loss(logits, target)
-        return F.cross_entropy(logits, target, label_smoothing=self.label_smoothing)
+        return F.cross_entropy(logits, target, label_smoothing=smoothing)
 
     def reset_step_cache(self) -> None:
         """重置单标签流式增量推理缓存。
@@ -319,6 +333,17 @@ class Model(nn.Module):
         self._patch_index = 0
 
     def _step_column(self, x_t: torch.Tensor) -> torch.Tensor | None:
+        """接收单个原始 TAM 列并更新因果 CNN 与 Mamba2 流式状态。
+
+        使用时机：
+            内部辅助方法，由 `step()` 逐列调用。
+
+        参数：
+            x_t (torch.Tensor): 当前时刻列特征，形状 `(B, num_channels)`。
+
+        返回：
+            torch.Tensor | None: 凑齐新 patch 时返回 `(B, num_class)` logits，否则返回 `None`。
+        """
         batch_size = x_t.shape[0]
         device = x_t.device
 

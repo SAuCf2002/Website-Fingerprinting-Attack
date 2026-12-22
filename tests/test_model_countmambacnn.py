@@ -282,3 +282,40 @@ def test_countmambacnn_global_and_causal_weights_are_mutually_loadable() -> None
     global_model = _make_model(seq_len=65, wtcm_num_rows=18, count_attention_pools="16,4", count_pre_ln=True)
     causal_model = _make_model(seq_len=65, wtcm_num_rows=18, count_attention_pools="1,1", count_pre_ln=True)
     causal_model.load_state_dict(global_model.state_dict(), strict=True)
+
+
+def test_countmambacnn_training_resume_and_label_smoothing_forwarding(tmp_path: Path) -> None:
+    """验证封装 best.pt 权重续训闭环与 ModelHooks label_smoothing 透传生效。"""
+    from engine.hooks import ModelHooks
+
+    torch.manual_seed(7)
+    model = _make_model(seq_len=65, wtcm_num_rows=18, count_attention_pools="16,4", count_pre_ln=True)
+    model.train()
+    x = torch.randn(2, 48, 18)
+    mask = torch.ones(2, 48, dtype=torch.bool)
+    labels = torch.tensor([1, 2], dtype=torch.long)
+
+    hooks_zero = ModelHooks(model, num_tabs=1, label_smoothing=0.0)
+    hooks_smooth = ModelHooks(model, num_tabs=1, label_smoothing=0.2)
+    outputs = model(x, mask)
+    torch.manual_seed(11)
+    loss_zero = hooks_zero.compute_train_loss(outputs, labels, padding_mask=mask)
+    torch.manual_seed(11)
+    loss_smooth = hooks_smooth.compute_train_loss(outputs, labels, padding_mask=mask)
+    assert not torch.isclose(loss_zero, loss_smooth)
+
+    # 保存封装格式 checkpoint，新建实例 strict=True 重载并继续 K50 反向更新
+    ckpt_path = tmp_path / "best.pt"
+    torch.save({"model": model.state_dict(), "config": {"epochs": 150}, "epoch": 5}, ckpt_path)
+
+    resumed = _make_model(seq_len=65, wtcm_num_rows=18, count_attention_pools="16,4", count_pre_ln=True)
+    resumed.load_state_dict(load_checkpoint_state_dict(ckpt_path, map_location="cpu"), strict=True)
+    resumed.train()
+    before = resumed.head.fc.weight.detach().clone()
+    opt = torch.optim.AdamW(resumed.parameters(), lr=1e-3)
+    resumed_loss = hooks_smooth.compute_train_loss(resumed(x, mask), labels, padding_mask=mask)
+    assert torch.isfinite(resumed_loss)
+    opt.zero_grad()
+    resumed_loss.backward()
+    opt.step()
+    assert not torch.equal(before, resumed.head.fc.weight)

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 from typing import Any
 
 import torch
@@ -187,6 +188,14 @@ class ModelHooks:
         """
         hook = getattr(self._model, "compute_train_loss", None)
         if callable(hook):
+            # 若模型钩子显式声明 label_smoothing，则透传引擎统一配置值（避免 CLI 参数被静默忽略）
+            if "label_smoothing" in inspect.signature(hook).parameters:
+                return hook(
+                    outputs,
+                    labels,
+                    padding_mask=padding_mask,
+                    label_smoothing=self._default_loss.label_smoothing,
+                )
             return hook(outputs, labels, padding_mask=padding_mask)
         return self._default_loss.train_loss(outputs, labels)
 
