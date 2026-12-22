@@ -238,6 +238,7 @@ class Engine:
             num_params=num_params,
             train_loss=None if train_stats is None else train_stats.last_train_loss,
             vali_loss=None if train_stats is None else train_stats.last_vali_loss,
+            best_val_score=None if train_stats is None else train_stats.best_val_score,
             total_train_time=None if train_stats is None else train_stats.total_train_time,
             train_epochs=None if train_stats is None else train_stats.completed_epochs,
             checkpoint_file=checkpoint_file,

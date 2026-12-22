@@ -253,10 +253,16 @@ def test_use_pretrained_resumes_from_workspace_checkpoint(tmp_path: Path) -> Non
         engine.run(workspace)
     assert workspace.checkpoint_path.is_file()
     assert workspace.report_path.is_file()
+    assert workspace.state_path.is_file()
 
-    # 将历史最佳分写为 1.0，续训时若当前分数未超越则不覆盖原权重
+    # 将 run_state.json 中的历史最佳验证分写为 1.0，续训时若当前分数未超越则不覆盖原权重
+    import json
+
     saved_before = load_checkpoint_state_dict(workspace.checkpoint_path, map_location="cpu")
-    workspace.report_path.write_text("F1: 1.000000\n", encoding="utf-8")
+    state = workspace.read_state()
+    assert state is not None
+    state["best_val_score"] = 1.0
+    workspace.state_path.write_text(json.dumps(state), encoding="utf-8")
 
     with Engine(config, model_factory=_TinyLinearModel) as engine:
         engine.run(workspace, use_pretrained=True)
@@ -293,7 +299,11 @@ def test_multitab_end_to_end_training_and_eval(tmp_path: Path) -> None:
     assert isinstance(metrics, EvalMetrics)
     assert metrics.is_multitab
     assert metrics.primary_metric_name == "AP@2"
-    assert workspace.read_best_metric(num_tabs=2) == pytest.approx(metrics.primary_score, abs=1e-4)
+    state = workspace.read_state()
+    assert state is not None
+    assert state["test_primary_score"] == pytest.approx(metrics.primary_score, abs=1e-4)
+    assert state["best_val_score"] is not None
+    assert workspace.read_best_metric(num_tabs=2) == pytest.approx(state["best_val_score"], abs=1e-6)
 
     saved = np.load(dump_path)
     assert saved["probs"].shape == (6, 4)
