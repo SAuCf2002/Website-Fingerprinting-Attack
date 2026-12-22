@@ -36,6 +36,7 @@ class TrainStats:
     last_vali_loss: float
     total_train_time: float
     completed_epochs: int
+    best_val_score: float | None
 
 
 def run_train_loop(
@@ -61,7 +62,7 @@ def run_train_loop(
         pretrained_best_score (float | None): 可选续训历史最佳指标（用于初始化 `EarlyStopping`）。
 
     返回：
-        TrainStats: 包含最终训练/验证损失、总耗时与实际完成轮数的不可变快照。
+        TrainStats: 包含最终训练/验证损失、最佳验证集指标、总耗时与实际完成轮数的不可变快照。
     """
     train_config = config.train
     if train_config is None:
@@ -218,4 +219,5 @@ def run_train_loop(
         last_vali_loss=last_vali_loss,
         total_train_time=time.time() - train_start,
         completed_epochs=epochs_run,
+        best_val_score=early_stopping.best_score,
     )

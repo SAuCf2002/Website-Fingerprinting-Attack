@@ -9,7 +9,14 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+import datetime
+import json
+import math
+import os
 from pathlib import Path
+import re
+import sys
+from typing import Any
 
 import torch
 
@@ -46,6 +53,7 @@ class RunSummary:
     num_params: int
     train_loss: float | None = None
     vali_loss: float | None = None
+    best_val_score: float | None = None
     total_train_time: float | None = None
     train_epochs: int | None = None
     checkpoint_file: str | os.PathLike[str] | None = None
@@ -137,6 +145,14 @@ def _format_setting(
     parts.append(f"wd{weight_decay}")
     parts.append(f"it{itr}_{itr_idx}")
     return "_".join(parts)
+
+
+def _finite_float_or_none(value: object) -> float | None:
+    """将有限数值转为 `float`，非数值或 `NaN`/`Inf` 统一归为 `None`（保障严格 JSON 兼容）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
 
 
 def _get_file_size_mb(file_path: str | os.PathLike[str] | None) -> float | None:
@@ -315,6 +331,11 @@ class RunWorkspace:
         return self.checkpoint_dir / "test_results.txt"
 
     @property
+    def state_path(self) -> Path:
+        """当前工作区结构化机读运行状态路径（`<checkpoint_dir>/run_state.json`）。"""
+        return self.checkpoint_dir / "run_state.json"
+
+    @property
     def summary_path(self) -> Path:
         """当前工作区汇总评估结果追加路径（`<output_dir>/result_classification.txt`）。"""
         return self.output_dir / "result_classification.txt"
@@ -427,24 +448,79 @@ class RunWorkspace:
             loaded_path=None,
         )
 
-    def record_result(self, summary: RunSummary) -> str:
-        """打印测试指标并将完整评估报告写入工作区 `test_results.txt` 与汇总文件。
+    def read_state(self) -> dict[str, Any] | None:
+        """读取工作区结构化运行状态 `run_state.json`。
 
         使用时机：
-            `Engine.test()` 计算完测试集指标后调用。
+            供 `read_best_metric()` 恢复验证集早停基线，以及下游统计/绘图脚本直接读取
+            机读指标而无需正则抓取 `test_results.txt`。
+
+        参数：
+            无
+
+        返回：
+            dict[str, Any] | None: 解析后的 JSON 字典；文件不存在或解析失败时返回 None。
+        """
+        if not self.state_path.is_file():
+            return None
+        try:
+            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def record_result(self, summary: RunSummary) -> str:
+        """打印测试指标、写入 `test_results.txt` / `run_state.json` 并追加汇总文件。
+
+        使用时机：
+            `Engine.test()` 计算完测试集指标后调用。纯评估模式（`best_val_score=None`）
+            若工作区已有同 `num_tabs` 的 `run_state.json`，会自动保留其历史 `best_val_score`，
+            避免纯评估覆盖训练期留存的验证集早停基线。
 
         参数：
             summary (RunSummary): 实验汇总数据快照。
 
         返回：
-            str: 实际写入磁盘的完整报告正文文本。
+            str: 实际写入磁盘的完整文本报告正文。
         """
         _print_result(summary)
-        report_text = format_report(summary)
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        report_text = format_report(summary, timestamp=timestamp)
 
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.report_path.write_text(report_text, encoding="utf-8")
         print(f"[File] Saved test results to {self.report_path}")
+
+        best_val_score = _finite_float_or_none(summary.best_val_score)
+        if best_val_score is None:
+            # 纯评估模式不覆盖已有训练记录的验证集最优分数，保证后续续训基线语义不被污染
+            prev_state = self.read_state()
+            if prev_state is not None and prev_state.get("num_tabs") == summary.metrics.num_tabs:
+                best_val_score = _finite_float_or_none(prev_state.get("best_val_score"))
+
+        state_payload: dict[str, Any] = {
+            "schema_version": 1,
+            "setting": summary.setting,
+            "timestamp": timestamp,
+            "num_tabs": summary.metrics.num_tabs,
+            "primary_metric": summary.metrics.primary_metric_name,
+            "best_val_score": best_val_score,
+            "test_primary_score": _finite_float_or_none(summary.metrics.primary_score),
+            "test_metrics": {
+                key: _finite_float_or_none(val) for key, val in summary.metrics.items()
+            },
+            "train_loss": _finite_float_or_none(summary.train_loss),
+            "vali_loss": _finite_float_or_none(summary.vali_loss),
+            "total_train_time": _finite_float_or_none(summary.total_train_time),
+            "train_epochs": summary.train_epochs,
+            "num_params": summary.num_params,
+            "checkpoint_size_mb": _finite_float_or_none(_get_file_size_mb(summary.checkpoint_file)),
+        }
+        self.state_path.write_text(
+            json.dumps(state_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(f"[File] Saved structured run state to {self.state_path}")
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         # 直接复用内存中的 report_text 追加写入汇总文件，避免多余的二次磁盘读取
@@ -455,10 +531,13 @@ class RunWorkspace:
         return report_text
 
     def read_best_metric(self, *, num_tabs: int = 1) -> float | None:
-        """从工作区 `test_results.txt` 中解析历史最佳核心指标（`F1` 或 `AP@K`）。
+        """读取工作区历史最佳早停基线（优先 `run_state.json` 的 `best_val_score`，兜底旧文本）。
 
         使用时机：
             同目录续训时由 `prepare_checkpoint()` 调用，为 `EarlyStopping` 恢复历史最佳基线。
+            优先读取结构化 `run_state.json` 中记录的验证集最佳指标 `best_val_score`，
+            从而彻底分离验证集早停基线与测试集评估结果；若 `run_state.json` 缺失则回退
+            解析历史 `test_results.txt`。
 
         参数：
             num_tabs (int): 标签页数；`1` 匹配 `F1`，`> 1` 匹配 `AP@{num_tabs}`。
@@ -466,12 +545,23 @@ class RunWorkspace:
         返回：
             float | None: 解析到的指标浮点数；文件不存在或解析失败时返回 None。
         """
+        metric_label = primary_metric_name(num_tabs)
+        state = self.read_state()
+        if state is not None and state.get("num_tabs") == num_tabs:
+            val_score = _finite_float_or_none(state.get("best_val_score"))
+            if val_score is not None:
+                print(f"[EarlyStopping] Loaded previous best val {metric_label}: {val_score:.4f}")
+                return val_score
+            test_score = _finite_float_or_none(state.get("test_primary_score"))
+            if test_score is not None:
+                print(f"[EarlyStopping] Loaded previous test {metric_label}: {test_score:.4f}")
+                return test_score
+
         if not self.report_path.is_file():
             return None
 
         try:
             content = self.report_path.read_text(encoding="utf-8")
-            metric_label = primary_metric_name(num_tabs)
             match = re.search(rf"{re.escape(metric_label)}[=:]\s*([\d.]+)", content, re.IGNORECASE)
             if match:
                 score = float(match.group(1))
