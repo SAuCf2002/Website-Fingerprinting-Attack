@@ -12,3 +12,4 @@ We abolish the legacy top-level `layer/` package and require each of the 11 reta
 - Removing or refactoring a model never breaks any other model.
 - Minor helper blocks may be duplicated across two models if both need similar primitives; this duplication is deliberate and preferred over cross-model coupling.
 - Each `model/<ModelName>/__init__.py` exports `Model` as the uniform entry point for framework registration.
+- Small single-file models stay in `model.py`; when split, sibling modules follow the flat canonical naming convention in `CODING_STANDARDS.md` (`model.py`, `stem.py`, `backbone.py`, `head.py`, plus optional substantial branches like `cnn.py` or `attention.py`) with zero `layers/` nesting.
