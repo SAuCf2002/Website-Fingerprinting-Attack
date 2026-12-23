@@ -54,6 +54,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选具体 Model Feature Dataset 目录；未指定时默认取 <data_root>/<dataset_id>",
     )
 
+    # 读取时时间前缀截断（ADR-0005；严格只读）
+    parser.add_argument(
+        "--test_time_percent",
+        type=float,
+        default=100.0,
+        help="TEST 按单条 trace 自身时长保留的百分比 (0, 100]；低于 100 仅支持纯评估模式",
+    )
+    parser.add_argument(
+        "--time_index_dir",
+        type=str,
+        default=None,
+        help="独立逐包索引目录（含同名 .h5 划分）；未指定时读取特征缓存内嵌的逐包信息",
+    )
+
     # 三级路径注入参数（CLI > 环境变量 > 相对默认目录）
     parser.add_argument("--data_root", type=str, default=None, help="数据集根目录（覆盖 WFA_DATA_ROOT）")
     parser.add_argument("--checkpoint_root", type=str, default=None, help="权重根目录（覆盖 WFA_CHECKPOINT_ROOT）")
@@ -195,6 +209,8 @@ def _build_engine_config(
         dump_probs_path=dump_probs_path,
         train=train_config,
         model_kwargs=resolved_model_kwargs,
+        test_time_percent=args.test_time_percent,
+        time_index_dir=Path(args.time_index_dir).expanduser() if args.time_index_dir else None,
     )
 
 

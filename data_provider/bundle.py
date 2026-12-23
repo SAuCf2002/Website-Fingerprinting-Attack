@@ -32,6 +32,9 @@ class FeatureDatasetProtocol(Protocol):
         root_path: str | os.PathLike[str],
         flag: str = "TRAIN",
         max_samples: int | float | None = None,
+        *,
+        time_percent: float | None = None,
+        time_index_dir: str | os.PathLike[str] | None = None,
     ) -> None: ...
 
     @property
@@ -101,6 +104,8 @@ class FeatureDataBundle:
         include_train: bool,
         shuffle_val: bool = False,
         val_max_samples: int | float | None = None,
+        test_time_percent: float | None = None,
+        time_index_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         """初始化只读数据划分并聚合显式 `DatasetMetadata`。
 
@@ -113,6 +118,9 @@ class FeatureDataBundle:
             include_train (bool): 是否打开训练与验证划分；False 表示纯评估模式。
             shuffle_val (bool): 验证集是否打乱样本，默认 False。
             val_max_samples (int | float | None): 仅作用于验证集的可选只读样本数上限。
+            test_time_percent (float | None): 仅作用于测试集的时间百分比截断（ADR-0005）；
+                `None` 或 100 表示全长。TRAIN 与 VALID 不受影响。
+            time_index_dir (str | os.PathLike[str] | None): 独立逐包索引目录；`None` 表示内嵌。
 
         返回：
             None: 参数非法抛出 `ValueError`；缺少 `.h5` 文件抛出 `FileNotFoundError` 并释放已打开句柄。
@@ -156,6 +164,8 @@ class FeatureDataBundle:
                 "TEST",
                 shuffle=False,
                 drop_last=False,
+                time_percent=test_time_percent,
+                time_index_dir=time_index_dir,
             )
         except Exception:
             # 任一划分打开失败时立即回收此前已打开的 HDF5 句柄，避免句柄泄漏
@@ -175,6 +185,8 @@ class FeatureDataBundle:
         shuffle: bool,
         drop_last: bool,
         max_samples: int | float | None = None,
+        time_percent: float | None = None,
+        time_index_dir: str | os.PathLike[str] | None = None,
     ) -> tuple[FeatureDatasetProtocol, DataLoader]:
         """按显式策略打开单个只读划分并构造对应 PyTorch DataLoader。
 
@@ -186,6 +198,8 @@ class FeatureDataBundle:
             shuffle (bool): 是否打乱样本顺序。
             drop_last (bool): 是否丢弃最后一个不足 `batch_size` 的尾批。
             max_samples (int | float | None): 可选只读样本数上限。
+            time_percent (float | None): 可选时间百分比截断。
+            time_index_dir (str | os.PathLike[str] | None): 可选独立逐包索引目录。
 
         返回：
             tuple[FeatureDatasetProtocol, DataLoader]: `(dataset, dataloader)` 二元组。
@@ -195,6 +209,8 @@ class FeatureDataBundle:
             root_path=self._root_path,
             flag=normalized_flag,
             max_samples=max_samples,
+            time_percent=time_percent,
+            time_index_dir=time_index_dir,
         )
         loader = self._build_loader(dataset, shuffle=shuffle, drop_last=drop_last)
         return dataset, loader
