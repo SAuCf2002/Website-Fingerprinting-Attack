@@ -14,7 +14,7 @@ def primary_metric_name(num_tabs: int) -> str:
     """根据标签页数量返回用于早停与报告回读的核心指标名称（`F1` 或 `AP@K`）。
 
     使用时机：
-        `EvalMetrics`、`RunWorkspace.read_best_metric()` 等需要统一单/多标签主指标命名时调用，
+        `EvalMetrics`、`RunWorkspace` 结果落盘 等需要统一单/多标签主指标命名时调用，
         避免各模块重复编写 `if num_tabs > 1` 分支。
 
     参数：

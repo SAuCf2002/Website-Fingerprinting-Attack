@@ -55,8 +55,12 @@ Adapting a pre-trained model checkpoint to a refactored model implementation sol
 _Avoid_: Weight conversion, fine-tuning adaptation
 
 **Run Workspace**:
-The isolated artifact location for a single training or evaluation iteration, holding its process log, best checkpoint, and evaluation reports.
+The isolated artifact location for a single training or evaluation iteration, holding its process log, best checkpoint, training report, and **Evaluation Records**. A training run only loads a best checkpoint that it saved itself or explicitly resumed.
 _Avoid_: Setting dir, checkpoint dir, output dir
+
+**Evaluation Record**:
+The stored result of one evaluation-only run, naming the checkpoint evaluated and the time percentage used; it is kept apart from, and never rewrites, the training report.
+_Avoid_: Test report (for evaluation-only runs)
 
 **Streaming State**:
 The bounded, caller-owned causal cache carried across incremental inference steps of a strictly causal **CountMambaCNN** sequence without recomputing historical inputs.

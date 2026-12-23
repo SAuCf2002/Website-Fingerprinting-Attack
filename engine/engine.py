@@ -110,7 +110,6 @@ class Engine:
             is_training=self.config.is_training,
             pretrained_model=pretrained_model,
             use_pretrained=use_pretrained,
-            num_tabs=self.metadata.num_tabs,
             map_location=self.device,
         )
         if resolution.state_dict is not None:
@@ -122,7 +121,7 @@ class Engine:
             print("========== Start Training ==========")
             train_stats = self.train(
                 workspace,
-                pretrained_best_score=resolution.best_score,
+                resumed=resolution.resumed,
             )
             reported_checkpoint = resolution.save_path
         else:
@@ -144,7 +143,7 @@ class Engine:
         self,
         workspace: RunWorkspace,
         *,
-        pretrained_best_score: float | None = None,
+        resumed: bool,
     ) -> TrainStats:
         """执行训练主循环并返回不可变 `TrainStats`，结束时重载验证集最优权重。
 
@@ -152,11 +151,11 @@ class Engine:
             由 `run()` 在训练模式下调用，或由细粒度测试直接调用。
 
         参数：
-            workspace (RunWorkspace): 本次迭代的隔离产物工作区（提供 `setting` 与 `checkpoint_path`）。
-            pretrained_best_score (float | None): 可选续训历史最佳指标。
+            workspace (RunWorkspace): 本次迭代的隔离产物工作区（提供最佳权重归属）。
+            resumed (bool): 模型是否已载入工作区现有权重续训。
 
         返回：
-            TrainStats: 包含最终训练/验证损失、总耗时与实际完成轮数的不可变快照。
+            TrainStats: 包含最终训练/验证损失、总耗时、实际完成轮数与提前中止原因的不可变快照。
         """
         train_loader = self._data.train_loader
         val_loader = self._data.val_loader
@@ -169,7 +168,7 @@ class Engine:
             validate_fn=self._evaluate_val,
             config=self.config,
             workspace=workspace,
-            pretrained_best_score=pretrained_best_score,
+            resumed=resumed,
         )
 
     def _evaluate_val(self) -> EvalResult:
@@ -210,7 +209,9 @@ class Engine:
         checkpoint_file: str | os.PathLike[str] | None = None,
         train_stats: TrainStats | None = None,
     ) -> EvalMetrics:
-        """在测试集上评估模型、可选导出概率分布，并委托工作区打印与持久化评估报告。
+        """在测试集上评估模型、可选导出概率分布，并委托工作区持久化结果。
+
+        训练配置写训练报告与状态文件；纯评估配置只写 Evaluation Record，不改动训练结果。
 
         使用时机：
             由 `run()` 或细粒度测试调用。
@@ -244,8 +245,12 @@ class Engine:
             total_train_time=None if train_stats is None else train_stats.total_train_time,
             train_epochs=None if train_stats is None else train_stats.completed_epochs,
             checkpoint_file=checkpoint_file,
+            abort_reason=None if train_stats is None else train_stats.abort_reason,
         )
-        workspace.record_result(summary)
+        if self.config.is_training:
+            workspace.record_result(summary)
+        else:
+            workspace.record_evaluation(summary, time_percent=100)
         return eval_result.metrics
 
     def close(self) -> None:
