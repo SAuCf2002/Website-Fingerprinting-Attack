@@ -19,12 +19,20 @@ A trace-level perturbation or padding mechanism (such as FRONT, RegulaTor, Tamar
 _Avoid_: Augmentation, preprocessing
 
 **Model Feature Dataset**:
-A model-ready tensor archive converted offline from **Raw Traces** or **Defended Traces** under a fixed split and **Exact Raw-Time Prefix Protocol**, consumed directly during training and evaluation.
+A model-ready tensor archive converted offline from **Raw Traces** or **Defended Traces** under a fixed split, consumed read-only during training and evaluation. Time prefixes may be derived from it as it is read under the **Exact Raw-Time Prefix Protocol**, and are never written back.
 _Avoid_: Raw dataset, cache
 
 **Offline Augmentation**:
 A model-specific offline sample generation step (such as Holmes attribution-based early-stage augmentation) applied when building a **Model Feature Dataset**, rather than during the training loop.
 _Avoid_: Online augmentation, training hook
+
+**Valid Extent**:
+The last position of a trace's feature representation that holds observed traffic; every position after it is padding.
+_Avoid_: Last index (ambiguous with **Observation End Time**), sequence length
+
+**Observation End Time**:
+The timestamp, in seconds, up to which a **Raw Trace** or **Defended Trace** has been observed.
+_Avoid_: Last index, duration
 
 ### Models & Feature Representations
 
@@ -39,8 +47,8 @@ _Avoid_: ATOM18 model
 ### Evaluation & Compatibility
 
 **Exact Raw-Time Prefix Protocol**:
-An evaluation protocol that truncates each **Raw Trace** or **Defended Trace** at exact float64 timestamp cutoffs `tau` over the first 5000 packet records before converting into each model's native **Model Feature Dataset**.
-_Avoid_: Fixed-length truncation, packet-count prefix
+A training and evaluation protocol that keeps only the packet records of a **Raw Trace** or **Defended Trace** (within its first 5000) whose exact float64 timestamp does not exceed a cutoff `tau`, and represents only those records in the model's native features. A percentage `p` means `p`% of that trace's own duration, from its first to its last record.
+_Avoid_: Fixed-length truncation, packet-count prefix, column-count prefix
 
 **Key-Only Checkpoint Remapping**:
 Adapting a pre-trained model checkpoint to a refactored model implementation solely by renaming `state_dict` parameter keys, without modifying any tensor values or numerical semantics.
