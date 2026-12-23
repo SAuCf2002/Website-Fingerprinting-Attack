@@ -1,41 +1,29 @@
-"""读取时的时间前缀截断（Exact Raw-Time Prefix Protocol，ADR-0005），严格只读。
-
-按特征缓存自身携带的元数据识别表示并重建边界列，不按模型名分支（ADR-0004）。
-当前支持 ATOM18 表示。
-"""
+"""ATOM18 表示的时间前缀：只重算截止时间所在的边界列，更早的列沿用缓存。"""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
-# 训练期随机前缀的百分比范围：每次读取在其中连续均匀抽取
-_TRAIN_PERCENT_MIN, _TRAIN_PERCENT_MAX = 10.0, 100.0
+from data_provider.time_prefix.base import (
+    PACKET_LIMIT,
+    PREFIX_PROTOCOLS,
+    TimePrefix,
+    attr_text,
+    check_record_counts,
+)
 
 _ATOM18_CAPACITY = 8192
 _ATOM18_CHANNELS = 18
 _ATOM18_WINDOW_SECONDS = 0.02
 _ATOM18_ATTRS = {"representation_version": "atom18-20ms-v1", "variant": "full", "storage": "log1p"}
 
-# 逐包信息约定：每条 trace 至多前 5000 个包，时间戳保持 float64 原值
-_PACKET_LIMIT = 5000
 _PACKET_KEYS = ("records", "native_bins", "record_counts")
 _INDEX_VERSION = "native-atom-time-index-v2"
-_INDEX_PROTOCOLS = (
-    "defended-first5000-native-exact-time-v1",
-    "undefended-first5000-native-exact-time-v2",
-)
 # 独立索引须与特征缓存逐行一致的字段；前两项必备，其余两侧都有时比对
 _REQUIRED_ROW_KEYS = ("y", "last_indexs")
 _OPTIONAL_ROW_KEYS = ("source_trace_id", "parent_trace_id")
-
-
-def _attr_text(handle: Any, name: str) -> str | None:
-    """读取字符串属性（兼容 bytes 存储）。"""
-    value = handle.attrs.get(name)
-    return value.decode() if isinstance(value, bytes) else value
 
 
 def _check_same_rows(features: Any, index: Any, index_path: Path) -> None:
@@ -44,24 +32,6 @@ def _check_same_rows(features: Any, index: Any, index_path: Path) -> None:
     for key in keys:
         if key not in features or key not in index or not np.array_equal(features[key][:], index[key][:]):
             raise ValueError(f"{index_path}: rows do not match the feature cache on {key!r}.")
-
-
-def draw_train_time_percent() -> float:
-    """抽取一次训练读取用的时间百分比。
-
-    使用时机：
-        `FeatureDataset` 开启训练期随机时间前缀时，每读一条样本调用一次。使用 PyTorch 的
-        全局随机流：单进程时由 `set_seed` 决定；多进程时 DataLoader 按同一基础种子为各
-        worker 分配独立的流，常驻 worker 的流跨 epoch 延续。
-
-    参数：
-        无
-
-    返回：
-        float: `[10, 100)` 内均匀分布的百分比；会推进当前进程的 PyTorch 随机状态。
-    """
-    fraction = torch.rand((), dtype=torch.float64).item()
-    return _TRAIN_PERCENT_MIN + (_TRAIN_PERCENT_MAX - _TRAIN_PERCENT_MIN) * fraction
 
 
 def rebuild_atom18_prefix(
@@ -74,7 +44,7 @@ def rebuild_atom18_prefix(
     """从完整 ATOM18 缓存矩阵得到按时间百分比截断后的矩阵与 Valid Extent。
 
     使用时机：
-        `Atom18TimePrefix.apply()` 读出单条样本的逐包信息后调用。
+        `Atom18TimePrefix` 读出单条样本的逐包信息后调用。
 
     参数：
         feature (np.ndarray): 完整缓存矩阵 `(8192, 18)`，`float32`、`log1p` 存储；原地改写。
@@ -121,11 +91,11 @@ def rebuild_atom18_prefix(
     return feature, boundary
 
 
-class Atom18TimePrefix:
-    """单个划分的 ATOM18 时间前缀读取器（懒打开只读句柄，兼容多进程 DataLoader）。
+class Atom18TimePrefix(TimePrefix):
+    """单个划分的 ATOM18 时间前缀读取器。
 
     使用时机：
-        `FeatureDataset` 被要求按时间百分比读取时构造，之后每条样本调用一次 `apply()`。
+        `open_time_prefix` 在特征缓存没有内嵌 `events` 时构造。
     """
 
     def __init__(self, feature_path: Path, time_index_dir: Path | None) -> None:
@@ -142,8 +112,7 @@ class Atom18TimePrefix:
         """
         import h5py
 
-        self.source_path = feature_path if time_index_dir is None else time_index_dir / feature_path.name
-        self._file: Any = None
+        super().__init__(feature_path if time_index_dir is None else time_index_dir / feature_path.name)
         if not self.source_path.is_file():
             raise FileNotFoundError(f"Per-packet time index not found: expected {self.source_path}.")
 
@@ -157,15 +126,15 @@ class Atom18TimePrefix:
                     f"{self.source_path}: time truncation needs per-packet information, "
                     f"but {missing} are missing."
                 )
-            actual = {key: _attr_text(features, key) for key in _ATOM18_ATTRS}
+            actual = {key: attr_text(features, key) for key in _ATOM18_ATTRS}
             shape = features["X"].shape[1:]
             if actual != _ATOM18_ATTRS or shape != (_ATOM18_CAPACITY, _ATOM18_CHANNELS):
                 raise ValueError(
                     f"{feature_path}: time truncation can only rebuild the full atom18-20ms-v1 "
                     f"representation, got attributes {actual} and sample shape {shape}."
                 )
-            version, protocol = _attr_text(source, "version"), _attr_text(source, "prefix_protocol")
-            if version != _INDEX_VERSION or protocol not in _INDEX_PROTOCOLS:
+            version, protocol = attr_text(source, "version"), attr_text(source, "prefix_protocol")
+            if version != _INDEX_VERSION or protocol not in PREFIX_PROTOCOLS:
                 raise ValueError(
                     f"{self.source_path}: unsupported per-packet index "
                     f"(version={version!r}, prefix_protocol={protocol!r})."
@@ -173,57 +142,26 @@ class Atom18TimePrefix:
             n = features["X"].shape[0]
             records = source["records"]
             if (
-                records.shape != (n, _PACKET_LIMIT, 2)
+                records.shape != (n, PACKET_LIMIT, 2)
                 or records.dtype != np.float64
-                or source["native_bins"].shape != (n, _PACKET_LIMIT)
+                or source["native_bins"].shape != (n, PACKET_LIMIT)
                 or source["record_counts"].shape != (n,)
             ):
                 raise ValueError(f"{self.source_path}: malformed per-packet datasets for {n} samples.")
             self._counts = np.asarray(source["record_counts"][:])
-            if np.any((self._counts < 1) | (self._counts > _PACKET_LIMIT)):
-                raise ValueError(f"{self.source_path}: record_counts must lie in [1, {_PACKET_LIMIT}].")
+            check_record_counts(self._counts, self.source_path)
             if time_index_dir is not None:
                 _check_same_rows(features, source, self.source_path)
 
-    def apply(
-        self,
-        index: int,
-        feature: np.ndarray,
-        full_extent: int,
-        time_percent: float,
+    def _truncate(
+        self, source: Any, index: int, feature: np.ndarray, full_extent: int, time_percent: float
     ) -> tuple[np.ndarray, int]:
-        """截断单条样本。
-
-        参数：
-            index (int): 样本行号。
-            feature (np.ndarray): 该样本的完整缓存矩阵（可写副本，会被原地改写）。
-            full_extent (int): 完整 trace 的 Valid Extent。
-            time_percent (float): 保留的时长百分比；100 时原样返回、不读逐包信息。
-
-        返回：
-            tuple[np.ndarray, int]: 截断后的矩阵与 Valid Extent。
-        """
-        if time_percent == 100:
-            return feature, full_extent
-        if self._file is None:
-            import h5py
-
-            self._file = h5py.File(self.source_path, "r", locking=False)
+        """读出单条样本的逐包信息并重算边界列。"""
         count = int(self._counts[index])
         return rebuild_atom18_prefix(
             feature,
             full_extent,
-            self._file["records"][index, :count],
-            self._file["native_bins"][index, :count],
+            source["records"][index, :count],
+            source["native_bins"][index, :count],
             time_percent,
         )
-
-    def close(self) -> None:
-        """关闭只读句柄（幂等）。"""
-        if self._file is not None:
-            self._file.close()
-            self._file = None
-
-    def __getstate__(self) -> dict[str, Any]:
-        """序列化前剥离不可跨进程传递的 HDF5 句柄。"""
-        return {**self.__dict__, "_file": None}

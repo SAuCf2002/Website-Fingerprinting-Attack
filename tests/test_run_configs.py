@@ -215,7 +215,7 @@ def test_invalid_launch_spec_and_empty_sweep_list_raise_value_error() -> None:
 @pytest.mark.parametrize(
     ("launcher_mod", "expected_model", "expected_prefix"),
     [
-        (countmamba_launcher, "CountMamba", (True, False)),
+        (countmamba_launcher, "CountMamba", (False, True)),
         (countmambacnn_launcher, "CountMambaCNN", (False, True)),
     ],
 )
@@ -242,7 +242,7 @@ def test_countmamba_family_launchers_emit_valid_run_cli_args(
     parsed = run.build_parser().parse_args(recorded[0][2:])
     assert parsed.model == expected_model
     assert parsed.dataset_id == "SYN_DS"
-    # (按列数采样, 按时间百分比采样)：CountMamba 的原生缓存时间截断尚未接入
+    # (按列数采样, 按时间百分比采样)：两个启动器都使用按时间百分比截断
     assert (parsed.prefix_sampling, parsed.train_time_prefix) == expected_prefix
     if expected_model == "CountMambaCNN":
         assert parsed.model_arg == ["count_pre_ln=True"]
