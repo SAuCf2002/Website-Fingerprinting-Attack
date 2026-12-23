@@ -5,8 +5,8 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -95,7 +95,7 @@ class PatchEmbed(nn.Module):
         """执行列级 2D 卷积嵌入。
 
         使用时机：
-            在 `CountMamba.Model.forward` 与 `_step_column` 中调用。
+            在 `CountMamba.Model.forward` 与 `step` 中调用。
 
         参数：
             x (torch.Tensor): 形状 `(B, 1, C, L)` 的输入张量。

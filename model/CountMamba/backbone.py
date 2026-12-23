@@ -156,7 +156,7 @@ class Mamba2Block(nn.Module):
         """分配单步递推所需的 `(conv_state, ssm_state)` 缓存。
 
         使用时机：
-            流式推理首个 patch 到达时由 `CountMamba.Model._step_column` 调用。
+            流式推理首个 patch 到达时由 `CountMamba.Model.step` 调用。
 
         参数：
             batch_size (int): 当前批次大小。
@@ -186,7 +186,7 @@ class Mamba2Block(nn.Module):
         """执行 SSD 单步递推并更新 `(conv_state, ssm_state)`。
 
         使用时机：
-            流式推理时由 `CountMamba.Model._step_column` 按 patch 逐层调用。
+            流式推理时由 `CountMamba.Model.step` 按 patch 逐层调用。
 
         参数：
             u_t (torch.Tensor): 当前 patch 特征，形状 `(B, d_model)`。

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, Protocol, cast, overload
 
 import torch
 import torch.nn as nn
@@ -29,6 +29,18 @@ DEPTH = 3
 DROP_PATH_RATE = 0.2
 PATCH_STRIDE_SINGLE_LABEL = 6
 PREFIX_SUPERVISION_SAMPLES = 50
+
+
+class _StreamingMambaBlock(Protocol):
+    """流式 Mamba2 块最小结构协议（供 `Model.step()` 静态类型收窄，兼容替身块）。"""
+
+    def allocate_step_cache(self, batch_size: int) -> Any:
+        """按批次大小分配单步递推缓存。"""
+        ...
+
+    def step(self, u_t: torch.Tensor, state: Any) -> tuple[torch.Tensor, Any]:
+        """消费一个 patch，返回 `(输出, 更新后的缓存)`。"""
+        ...
 
 
 @dataclass
@@ -386,6 +398,26 @@ class Model(nn.Module):
             raise RuntimeError("CountMamba streaming only supports single-label models.")
         self._stream_state = None
 
+    @overload
+    def step(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        *,
+        state: None = None,
+        return_state: Literal[False] = False,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]: ...
+
+    @overload
+    def step(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        *,
+        state: StreamState | None = None,
+        return_state: Literal[True],
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int], StreamState]: ...
+
     @torch.no_grad()
     def step(
         self,
@@ -432,6 +464,8 @@ class Model(nn.Module):
         positions: list[int] = []
         batch_size = x.shape[0]
         assert isinstance(self.local_model, CausalCNN)
+        # ModuleList 元素静态类型为 nn.Module，收窄为流式协议后才能调用单步接口
+        stream_blocks = [cast(_StreamingMambaBlock, blk) for blk in self.blocks]
 
         for idx in range(x.shape[1]):
             observed = valid[:, idx]
@@ -449,15 +483,15 @@ class Model(nn.Module):
                 continue
 
             if current.mamba is None:
-                current.mamba = [blk.allocate_step_cache(batch_size) for blk in self.blocks]
+                current.mamba = [blk.allocate_step_cache(batch_size) for blk in stream_blocks]
                 cls_x = (self.cls_token.squeeze(1) + self.pos_embed[:, 0, :]).expand(batch_size, -1)
-                for blk_idx, (blk, drop) in enumerate(zip(self.blocks, self.droppaths)):
+                for blk_idx, (blk, drop) in enumerate(zip(stream_blocks, self.droppaths)):
                     out, current.mamba[blk_idx] = blk.step(cls_x, current.mamba[blk_idx])
                     cls_x = drop(out) + cls_x
 
             clip_index = min(current.patch_index, self.pos_embed.shape[1] - 2)
             patch = patch + self.pos_embed[:, 1 + clip_index, :]
-            for blk_idx, (blk, drop) in enumerate(zip(self.blocks, self.droppaths)):
+            for blk_idx, (blk, drop) in enumerate(zip(stream_blocks, self.droppaths)):
                 out, current.mamba[blk_idx] = blk.step(patch, current.mamba[blk_idx])
                 patch = drop(out) + patch
 

@@ -211,7 +211,7 @@ def test_run_state_json_separates_val_and_test_baselines_and_preserves_on_eval(t
         setting=ws.setting,
         metrics=EvalMetrics(
             num_tabs=1,
-            values={"total_loss": 0.25, "accuracy": 0.86, "recall": 0.85, "precision": 0.86, "f1": 0.85, "tpr": 0.85, "fpr": 0.01},
+            scores={"total_loss": 0.25, "accuracy": 0.86, "recall": 0.85, "precision": 0.86, "f1": 0.85, "tpr": 0.85, "fpr": 0.01},
         ),
         num_params=1024,
         train_loss=0.18,
@@ -236,7 +236,7 @@ def test_run_state_json_separates_val_and_test_baselines_and_preserves_on_eval(t
         setting=ws.setting,
         metrics=EvalMetrics(
             num_tabs=1,
-            values={"total_loss": 0.30, "accuracy": 0.81, "recall": 0.80, "precision": 0.81, "f1": 0.80, "tpr": 0.80, "fpr": 0.02},
+            scores={"total_loss": 0.30, "accuracy": 0.81, "recall": 0.80, "precision": 0.81, "f1": 0.80, "tpr": 0.80, "fpr": 0.02},
         ),
         num_params=1024,
     )

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime
+import json
+import math
 import os
 import re
 import sys
@@ -9,13 +11,7 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-import datetime
-import json
-import math
-import os
 from pathlib import Path
-import re
-import sys
 from typing import Any
 
 import torch

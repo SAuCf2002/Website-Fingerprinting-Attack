@@ -1,4 +1,5 @@
 /.agents/skills/
+/.claude/skills/
 
 # Runtime data, checkpoints, and outputs (relative defaults)
 /data/
