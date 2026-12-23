@@ -358,7 +358,8 @@ def run_model_launcher(
                     desc = f"{base_desc}_{suffix}" if suffix else base_desc
                     chained_ckpt = (
                         str(_derive_stage_checkpoint_path(prev_stage_argv))
-                        if stage.chain_from_previous and prev_stage_argv is not None
+                        # 纯评估时各阶段读自己工作区的权重，只有训练才串联上一阶段
+                        if args.is_training and stage.chain_from_previous and prev_stage_argv is not None
                         else None
                     )
 

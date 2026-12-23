@@ -5,7 +5,6 @@ import datetime
 import json
 import math
 import os
-import re
 import sys
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
@@ -17,7 +16,7 @@ from typing import Any
 import torch
 
 from util.checkpoint import load_checkpoint_state_dict
-from util.metrics import EvalMetrics, primary_metric_name
+from util.metrics import EvalMetrics
 from util.paths import ProjectPaths
 
 
@@ -27,11 +26,11 @@ class CheckpointResolution:
 
     使用时机：
         由 `RunWorkspace.prepare_checkpoint()` 返回，供 `Engine.run()` 决定加载哪些权重、
-        是否继承历史早停基线，以及最终测试报告应统计哪个权重文件的磁盘体积。
+        这些权重是否为同目录续训，以及最终测试报告应统计哪个权重文件的磁盘体积。
     """
 
     state_dict: OrderedDict[str, torch.Tensor] | None
-    best_score: float | None
+    resumed: bool
     save_path: Path
     loaded_path: Path | None
 
@@ -41,7 +40,8 @@ class RunSummary:
     """单次实验评估结果的不可变汇总快照。
 
     使用时机：
-        测试阶段（`Engine.test()`）结束后组装，交给 `RunWorkspace.record_result()` 打印并落盘。
+        测试阶段（`Engine.test()`）结束后组装；训练运行交给 `RunWorkspace.record_result()`，
+        纯评估交给 `RunWorkspace.record_evaluation()`。
     """
 
     setting: str
@@ -53,6 +53,7 @@ class RunSummary:
     total_train_time: float | None = None
     train_epochs: int | None = None
     checkpoint_file: str | os.PathLike[str] | None = None
+    abort_reason: str | None = None
 
 
 class _TeeStream:
@@ -209,6 +210,8 @@ def format_report(summary: RunSummary, *, timestamp: str | None = None) -> str:
     lines.append(f"Model Parameters: {summary.num_params}")
     size = _get_file_size_mb(summary.checkpoint_file)
     lines.append(f"Model Size: {size:.2f}MB" if size is not None else "Model Size: N/A")
+    if summary.abort_reason is not None:
+        lines.append(f"Aborted: {summary.abort_reason}")
     lines.append("=" * 60)
     return "\n".join(lines) + "\n"
 
@@ -230,6 +233,64 @@ def _print_result(summary: RunSummary) -> None:
     print(f"[Result] Parameters: {summary.num_params}")
     size = _get_file_size_mb(summary.checkpoint_file)
     print(f"[Result] Checkpoint Size: {size:.2f}MB" if size is not None else "[Result] Checkpoint Size: N/A")
+
+
+class BestCheckpoint:
+    """单次训练运行对工作区最佳权重的归属：只有本次存出或续训接管的权重才可加载。
+
+    使用时机：
+        由 `RunWorkspace.open_best_checkpoint()` 在训练开始时构造，供训练主循环使用；
+        早停逻辑只判断分数是否提升，存取权重一律经由本对象。
+    """
+
+    def __init__(self, workspace: RunWorkspace, *, resumed: bool) -> None:
+        """绑定工作区。
+
+        参数：
+            workspace (RunWorkspace): 权重所在的工作区。
+            resumed (bool): 为 True 时接管工作区现有权重作为本次的初始最佳。
+
+        返回：
+            None
+        """
+        self._workspace = workspace
+        self._available = resumed
+        self._overwritten = False
+
+    def save(self, model: torch.nn.Module) -> None:
+        """保存当前模型为最佳权重。
+
+        参数：
+            model (torch.nn.Module): 待保存 `state_dict()` 的模型。
+
+        返回：
+            None: 本次第一次写入前删除旧训练报告与状态文件，避免新权重配旧报告
+                （历史报告全文仍保留在汇总文件中）。
+        """
+        workspace = self._workspace
+        workspace.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        if not self._overwritten:
+            workspace.report_path.unlink(missing_ok=True)
+            workspace.state_path.unlink(missing_ok=True)
+            self._overwritten = True
+        torch.save(model.state_dict(), workspace.checkpoint_path)
+        self._available = True
+
+    def load_state_dict(self, map_location: str | torch.device) -> OrderedDict[str, torch.Tensor]:
+        """读取本次运行的最佳权重。
+
+        参数：
+            map_location (str | torch.device): 张量加载目标设备。
+
+        返回：
+            OrderedDict[str, torch.Tensor]: 解包后的权重；本次没有任何可用权重时抛出 `RuntimeError`。
+        """
+        if not self._available:
+            raise RuntimeError(
+                f"本次运行没有存出任何权重（{self._workspace.setting}），"
+                "拒绝加载工作区中遗留的旧权重。"
+            )
+        return load_checkpoint_state_dict(self._workspace.checkpoint_path, map_location=map_location)
 
 
 @dataclass(frozen=True)
@@ -336,6 +397,17 @@ class RunWorkspace:
         """当前工作区汇总评估结果追加路径（`<output_dir>/result_classification.txt`）。"""
         return self.output_dir / "result_classification.txt"
 
+    def open_best_checkpoint(self, *, resumed: bool) -> BestCheckpoint:
+        """为一次训练运行开启最佳权重归属。
+
+        参数：
+            resumed (bool): 是否接管工作区现有权重（同目录续训）。
+
+        返回：
+            BestCheckpoint: 本次运行专属的权重存取对象。
+        """
+        return BestCheckpoint(self, resumed=resumed)
+
     @contextmanager
     def capture_logs(self, *, enabled: bool = True, mode: str = "w") -> Iterator[Path | None]:
         """在上下文内将当前 `sys.stdout`/`sys.stderr` 同步镜像到 `process.txt`，退出时精准恢复原流。
@@ -377,30 +449,28 @@ class RunWorkspace:
         is_training: bool,
         pretrained_model: str | os.PathLike[str] | None = None,
         use_pretrained: bool = False,
-        num_tabs: int = 1,
         map_location: str | torch.device = "cpu",
     ) -> CheckpointResolution:
-        """按运行模式解析本次实验的权重加载来源、早停历史基线与保存路径。
+        """按运行模式解析本次实验的权重加载来源与保存路径。
 
         使用时机：
             `Engine.run()` 启动阶段调用，严格区分外部预训练权重与同目录续训语义：
             - 指定外部 `pretrained_model`：加载该外部文件，`loaded_path` 指向外部文件；
-              不读取当前工作区的历史 `test_results.txt`（避免微调被旧实验分数锁死早停）；
+              不继承任何早停基线；
               纯评估模式也不提前创建空的 `checkpoint_dir`。
             - 纯评估模式（未指定外部权重）：加载当前工作区 `checkpoint.pth`。
             - 同目录续训（`is_training=True` 且 `use_pretrained=True` 且本地权重存在）：
-              加载当前工作区 `checkpoint.pth`，并解析同目录 `test_results.txt` 作为早停基线。
-            - 全新训练：创建 `checkpoint_dir` 并返回空权重与空基线。
+              加载当前工作区 `checkpoint.pth`，早停基线由训练循环当场在 VALID 上评出。
+            - 全新训练：创建 `checkpoint_dir` 并返回空权重。
 
         参数：
             is_training (bool): 是否为训练模式；False 表示纯评估模式。
             pretrained_model (str | os.PathLike[str] | None): 可选外部预训练权重路径。
             use_pretrained (bool): 训练模式下是否尝试从当前工作区续训，默认 False。
-            num_tabs (int): 标签页数，仅在同目录续训时用于解析 `F1` 或 `AP@K`。
             map_location (str | torch.device): 张量加载目标设备，默认 `'cpu'`。
 
         返回：
-            CheckpointResolution: 包含解包后权重、历史基线、保存路径与实际加载路径的不可变快照。
+            CheckpointResolution: 包含解包后权重、续训标记、保存路径与实际加载路径的不可变快照。
         """
         if pretrained_model:
             load_path = Path(pretrained_model)
@@ -410,7 +480,7 @@ class RunWorkspace:
             state_dict = load_checkpoint_state_dict(load_path, map_location=map_location)
             return CheckpointResolution(
                 state_dict=state_dict,
-                best_score=None,
+                resumed=False,
                 save_path=self.checkpoint_path,
                 loaded_path=load_path,
             )
@@ -420,7 +490,7 @@ class RunWorkspace:
             state_dict = load_checkpoint_state_dict(self.checkpoint_path, map_location=map_location)
             return CheckpointResolution(
                 state_dict=state_dict,
-                best_score=None,
+                resumed=False,
                 save_path=self.checkpoint_path,
                 loaded_path=self.checkpoint_path,
             )
@@ -429,17 +499,16 @@ class RunWorkspace:
         if use_pretrained and self.checkpoint_path.is_file():
             print(f"[Model] Loading checkpoint: {self.checkpoint_path}")
             state_dict = load_checkpoint_state_dict(self.checkpoint_path, map_location=map_location)
-            best_score = self.read_best_metric(num_tabs=num_tabs)
             return CheckpointResolution(
                 state_dict=state_dict,
-                best_score=best_score,
+                resumed=True,
                 save_path=self.checkpoint_path,
                 loaded_path=self.checkpoint_path,
             )
 
         return CheckpointResolution(
             state_dict=None,
-            best_score=None,
+            resumed=False,
             save_path=self.checkpoint_path,
             loaded_path=None,
         )
@@ -448,8 +517,7 @@ class RunWorkspace:
         """读取工作区结构化运行状态 `run_state.json`。
 
         使用时机：
-            供 `read_best_metric()` 恢复验证集早停基线，以及下游统计/绘图脚本直接读取
-            机读指标而无需正则抓取 `test_results.txt`。
+            供下游统计/绘图脚本直接读取机读指标，无需正则抓取 `test_results.txt`。
 
         参数：
             无
@@ -466,12 +534,10 @@ class RunWorkspace:
         return payload if isinstance(payload, dict) else None
 
     def record_result(self, summary: RunSummary) -> str:
-        """打印测试指标、写入 `test_results.txt` / `run_state.json` 并追加汇总文件。
+        """打印测试指标、写入训练报告与状态文件并追加汇总文件。
 
         使用时机：
-            `Engine.test()` 计算完测试集指标后调用。纯评估模式（`best_val_score=None`）
-            若工作区已有同 `num_tabs` 的 `run_state.json`，会自动保留其历史 `best_val_score`，
-            避免纯评估覆盖训练期留存的验证集早停基线。
+            训练运行的 `Engine.test()` 计算完测试集指标后调用。
 
         参数：
             summary (RunSummary): 实验汇总数据快照。
@@ -487,20 +553,13 @@ class RunWorkspace:
         self.report_path.write_text(report_text, encoding="utf-8")
         print(f"[File] Saved test results to {self.report_path}")
 
-        best_val_score = _finite_float_or_none(summary.best_val_score)
-        if best_val_score is None:
-            # 纯评估模式不覆盖已有训练记录的验证集最优分数，保证后续续训基线语义不被污染
-            prev_state = self.read_state()
-            if prev_state is not None and prev_state.get("num_tabs") == summary.metrics.num_tabs:
-                best_val_score = _finite_float_or_none(prev_state.get("best_val_score"))
-
         state_payload: dict[str, Any] = {
             "schema_version": 1,
             "setting": summary.setting,
             "timestamp": timestamp,
             "num_tabs": summary.metrics.num_tabs,
             "primary_metric": summary.metrics.primary_metric_name,
-            "best_val_score": best_val_score,
+            "best_val_score": _finite_float_or_none(summary.best_val_score),
             "test_primary_score": _finite_float_or_none(summary.metrics.primary_score),
             "test_metrics": {
                 key: _finite_float_or_none(val) for key, val in summary.metrics.items()
@@ -511,58 +570,63 @@ class RunWorkspace:
             "train_epochs": summary.train_epochs,
             "num_params": summary.num_params,
             "checkpoint_size_mb": _finite_float_or_none(_get_file_size_mb(summary.checkpoint_file)),
+            "abort_reason": summary.abort_reason,
         }
-        self.state_path.write_text(
-            json.dumps(state_payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        self._write_json(self.state_path, state_payload)
         print(f"[File] Saved structured run state to {self.state_path}")
 
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        # 直接复用内存中的 report_text 追加写入汇总文件，避免多余的二次磁盘读取
-        with self.summary_path.open("a", encoding="utf-8") as handle:
-            handle.write(report_text)
-        print(f"[File] Appended test results to {self.summary_path}")
-
+        self._append_summary(report_text)
         return report_text
 
-    def read_best_metric(self, *, num_tabs: int = 1) -> float | None:
-        """读取工作区历史最佳早停基线（优先 `run_state.json` 的 `best_val_score`，兜底旧文本）。
+    def record_evaluation(self, summary: RunSummary, *, time_percent: float) -> Path:
+        """写入一份 Evaluation Record 并追加汇总文件，不改动训练报告与状态文件。
 
         使用时机：
-            同目录续训时由 `prepare_checkpoint()` 调用，为 `EarlyStopping` 恢复历史最佳基线。
-            优先读取结构化 `run_state.json` 中记录的验证集最佳指标 `best_val_score`，
-            从而彻底分离验证集早停基线与测试集评估结果；若 `run_state.json` 缺失则回退
-            解析历史 `test_results.txt`。
+            纯评估运行的 `Engine.test()` 计算完测试集指标后调用。
 
         参数：
-            num_tabs (int): 标签页数；`1` 匹配 `F1`，`> 1` 匹配 `AP@{num_tabs}`。
+            summary (RunSummary): 评估汇总快照，`checkpoint_file` 为被评权重。
+            time_percent (float): 评估所用的时间百分比（全长为 100）。
 
         返回：
-            float | None: 解析到的指标浮点数；文件不存在或解析失败时返回 None。
+            Path: `<checkpoint_dir>/eval_p<百分比>.json`；同名记录直接覆盖。
         """
-        metric_label = primary_metric_name(num_tabs)
-        state = self.read_state()
-        if state is not None and state.get("num_tabs") == num_tabs:
-            val_score = _finite_float_or_none(state.get("best_val_score"))
-            if val_score is not None:
-                print(f"[EarlyStopping] Loaded previous best val {metric_label}: {val_score:.4f}")
-                return val_score
-            test_score = _finite_float_or_none(state.get("test_primary_score"))
-            if test_score is not None:
-                print(f"[EarlyStopping] Loaded previous test {metric_label}: {test_score:.4f}")
-                return test_score
+        _print_result(summary)
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        checkpoint = (
+            None if summary.checkpoint_file is None else str(Path(summary.checkpoint_file).resolve())
+        )
+        record_path = self.checkpoint_dir / f"eval_p{time_percent:g}.json"
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        self._write_json(
+            record_path,
+            {
+                "setting": summary.setting,
+                "timestamp": timestamp,
+                "time_percent": time_percent,
+                "checkpoint": checkpoint,
+                "num_tabs": summary.metrics.num_tabs,
+                "primary_metric": summary.metrics.primary_metric_name,
+                "test_primary_score": _finite_float_or_none(summary.metrics.primary_score),
+                "test_metrics": {
+                    key: _finite_float_or_none(val) for key, val in summary.metrics.items()
+                },
+                "num_params": summary.num_params,
+            },
+        )
+        print(f"[File] Saved evaluation record to {record_path}")
 
-        if not self.report_path.is_file():
-            return None
+        report_text = format_report(summary, timestamp=timestamp)
+        self._append_summary(f"{report_text}Checkpoint: {checkpoint}\nTime Percent: {time_percent:g}\n")
+        return record_path
 
-        try:
-            content = self.report_path.read_text(encoding="utf-8")
-            match = re.search(rf"{re.escape(metric_label)}[=:]\s*([\d.]+)", content, re.IGNORECASE)
-            if match:
-                score = float(match.group(1))
-                print(f"[EarlyStopping] Loaded previous best {metric_label}: {score:.4f}")
-                return score
-        except Exception:
-            print("[Warning] Failed to parse previous best metric; starting from scratch.")
-        return None
+    def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
+        """以统一格式写出 UTF-8 JSON。"""
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def _append_summary(self, text: str) -> None:
+        """将报告正文追加到汇总文件。"""
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        with self.summary_path.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        print(f"[File] Appended test results to {self.summary_path}")

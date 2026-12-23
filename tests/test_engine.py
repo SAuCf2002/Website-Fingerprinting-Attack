@@ -218,7 +218,7 @@ def test_non_finite_train_loss_and_gradient_are_skipped(tmp_path: Path) -> None:
 
 
 def test_non_finite_validation_loss_stops_training_early(tmp_path: Path) -> None:
-    """验证验证阶段出现非有限损失时立即中止训练，不继续跑完剩余轮次。"""
+    """验证首轮验证损失即非有限时中止训练并报错，不落任何权重。"""
     dataset_dir = tmp_path / "data" / "nonfinite_val"
     _create_synthetic_df_dataset(dataset_dir, num_samples=4, seq_len=16, num_class=2)
     paths = _make_paths(tmp_path)
@@ -237,39 +237,9 @@ def test_non_finite_validation_loss_stops_training_early(tmp_path: Path) -> None
     workspace = RunWorkspace.for_setting(paths, "nan_eval")
 
     with Engine(config, model_factory=NanEvalModel) as engine:
-        stats = engine.train(workspace)
-        assert stats.completed_epochs == 1
-
-
-def test_use_pretrained_resumes_from_workspace_checkpoint(tmp_path: Path) -> None:
-    """验证 use_pretrained=True 续训流程：加载已有工作区权重并继承历史最佳分数。"""
-    dataset_dir = tmp_path / "data" / "resume_ds"
-    _create_synthetic_df_dataset(dataset_dir, num_samples=4, seq_len=16, num_class=2)
-    paths = _make_paths(tmp_path)
-    workspace = RunWorkspace.for_setting(paths, "resume_run")
-
-    config = _make_test_config(dataset_dir, model="TinyLinear", batch_size=2)
-    with Engine(config, model_factory=_TinyLinearModel) as engine:
-        engine.run(workspace)
-    assert workspace.checkpoint_path.is_file()
-    assert workspace.report_path.is_file()
-    assert workspace.state_path.is_file()
-
-    # 将 run_state.json 中的历史最佳验证分写为 1.0，续训时若当前分数未超越则不覆盖原权重
-    import json
-
-    saved_before = load_checkpoint_state_dict(workspace.checkpoint_path, map_location="cpu")
-    state = workspace.read_state()
-    assert state is not None
-    state["best_val_score"] = 1.0
-    workspace.state_path.write_text(json.dumps(state), encoding="utf-8")
-
-    with Engine(config, model_factory=_TinyLinearModel) as engine:
-        engine.run(workspace, use_pretrained=True)
-
-    saved_after = load_checkpoint_state_dict(workspace.checkpoint_path, map_location="cpu")
-    for key, tensor in saved_before.items():
-        assert torch.equal(saved_after[key], tensor)
+        with pytest.raises(RuntimeError, match="没有存出任何权重"):
+            engine.train(workspace)
+    assert not workspace.checkpoint_path.exists()
 
 
 def test_multitab_end_to_end_training_and_eval(tmp_path: Path) -> None:
@@ -303,7 +273,6 @@ def test_multitab_end_to_end_training_and_eval(tmp_path: Path) -> None:
     assert state is not None
     assert state["test_primary_score"] == pytest.approx(metrics.primary_score, abs=1e-4)
     assert state["best_val_score"] is not None
-    assert workspace.read_best_metric(num_tabs=2) == pytest.approx(state["best_val_score"], abs=1e-6)
 
     saved = np.load(dump_path)
     assert saved["probs"].shape == (6, 4)
