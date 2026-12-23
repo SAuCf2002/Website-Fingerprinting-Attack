@@ -76,7 +76,7 @@ class DatasetMetadata:
 
     使用时机：
         由 `FeatureDataset.__init__` 在打开数据文件时自动推导并通过 `.metadata` 暴露，
-        供实验引擎构造模型、配置损失函数和评估指标，替代旧版静默改写 `args` 的隐式契约。
+        供实验引擎构造模型、配置损失函数和评估指标。
     """
 
     num_class: int
@@ -108,19 +108,7 @@ def normalize_split_flag(flag: str) -> str:
 
 
 def _resolve_sample_limit(total_samples: int, max_samples: int | float | None) -> int:
-    """根据可选 `max_samples` 计算实际使用的样本数量上限。
-
-    使用时机：
-        内部辅助函数，由 `FeatureDataset.__init__` 在只读切片样本数时调用。
-
-    参数：
-        total_samples (int): 磁盘数据文件中的总样本条数。
-        max_samples (int | float | None): 样本上限；`None` 表示全量，
-            `(0, 1]` 浮点数表示按比例截取，`> 1` 数值表示取前 `int(max_samples)` 条。
-
-    返回：
-        int: 截断到 `[1, total_samples]` 范围内的有效样本数；非法非正数抛出 `ValueError`。
-    """
+    """计算实际样本数：`None` 为全量，`(0, 1]` 浮点按比例，否则取前 `int(max_samples)` 条；非正数抛 `ValueError`。"""
     if max_samples is None:
         return total_samples
     if max_samples <= 0:
@@ -133,18 +121,7 @@ def _resolve_sample_limit(total_samples: int, max_samples: int | float | None) -
 
 
 def _infer_label_metadata(y_array: np.ndarray) -> tuple[int, int, bool]:
-    """从标签数组 `y` 推导类别数、标签页数以及是否为多标签任务。
-
-    使用时机：
-        内部辅助函数，由 `FeatureDataset.__init__` 在构造 `DatasetMetadata` 时调用。
-
-    参数：
-        y_array (np.ndarray): 已读取到内存的标签数组；单标签为 `(N,)` 整数索引，
-            多标签为 `(N, C)` 二值矩阵。
-
-    返回：
-        tuple[int, int, bool]: `(num_class, num_tabs, is_multitab)` 三元组。
-    """
+    """从单标签索引 `(N,)` 或多标签二值矩阵 `(N, C)` 推导 `(num_class, num_tabs, is_multitab)`。"""
     if y_array.ndim == 2 and y_array.shape[1] > 1:
         num_class = int(y_array.shape[1])
         # 遍历全部样本统计单条样本最大激活标签数，避免开集多标签第 0 条恰好全 0/单激活导致误判
@@ -319,17 +296,7 @@ class FeatureDataset(Dataset):
         return (self._h5_path, self._time_prefix.source_path)
 
     def _ensure_h5_open(self) -> tuple[Any, Any]:
-        """按需打开底层只读 HDF5 文件句柄（兼容多进程 DataLoader 懒打开）。
-
-        使用时机：
-            内部辅助函数，由 `__init__` 与 `__getitem__` 在访问特征矩阵前调用。
-
-        参数：
-            无
-
-        返回：
-            tuple[Any, Any]: 已打开的 `(h5_file, X_dataset)` 二元组。
-        """
+        """按需打开只读 HDF5 句柄（兼容多进程 DataLoader 懒打开），返回 `(h5_file, X_dataset)`。"""
         if self._h5_file is None:
             import h5py
 

@@ -15,7 +15,7 @@ from run_configs.launcher import (
     dataset_ids,
 )
 
-# DF 专属训练配置（与 run.py 通用默认值一致的参数不在此重复声明）
+# DF 训练超参配置（显式固化以便实验复现与手动扫参）
 # 手动扫参时，可直接将任意值改为列表（例如 "learning_rate": ["0.001", "0.002"]），
 # 多个列表会自动按笛卡尔积展开并为每组生成独立 description 后缀。
 DF_BASE_ARGS: dict[str, ParamValue] = {

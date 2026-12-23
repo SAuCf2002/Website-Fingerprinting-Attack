@@ -1,7 +1,7 @@
 """多划分只读 Model Feature Dataset 生命周期管理与批次设备迁移。
 
-本模块将原分散在 `Engine` 与工厂函数中的划分打开、验证集截断路由、纯评估模式懒加载训练集、
-HDF5 文件句柄统一释放以及数据集类型注册表收口为单一深模块 `FeatureDataBundle`。
+`FeatureDataBundle` 负责划分打开、验证集样本截断、纯评估模式下懒加载训练集、
+HDF5 文件句柄释放；数据集类型注册表 `DATASET_REGISTRY` 也在此定义。
 """
 from __future__ import annotations
 
@@ -187,21 +187,7 @@ class FeatureDataBundle:
         time_selection: TimeSelection,
         max_samples: int | float | None = None,
     ) -> tuple[FeatureDataset, DataLoader]:
-        """按显式策略打开单个只读划分并构造对应 PyTorch DataLoader。
-
-        使用时机：
-            内部辅助函数，由 `__init__` 与 `get_eval_train_loader` 调用。
-
-        参数：
-            flag (str): 数据划分名称（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`）。
-            shuffle (bool): 是否打乱样本顺序。
-            drop_last (bool): 是否丢弃最后一个不足 `batch_size` 的尾批。
-            time_selection (TimeSelection): 本划分的时间前缀选取方式。
-            max_samples (int | float | None): 可选只读样本数上限。
-
-        返回：
-            tuple[FeatureDataset, DataLoader]: `(dataset, dataloader)` 二元组。
-        """
+        """按显式策略打开单个只读划分，返回 `(dataset, dataloader)`。"""
         normalized_flag = normalize_split_flag(flag)
         dataset = FeatureDataset(
             root_path=self._root_path,

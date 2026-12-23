@@ -10,7 +10,7 @@ from typing import Type
 
 import torch.nn as nn
 
-# 模型名 -> 自包含模型子包路径映射（后续工单按需追加新迁入模型）
+# 模型名 -> 自包含模型子包路径映射
 _MODEL_MODULES: dict[str, str] = {
     "AWF": "model.AWF",
     "TikTok": "model.TikTok",
@@ -29,7 +29,7 @@ def get_model_class(model_name: str) -> Type[nn.Module]:
     """按模型名称惰性加载并返回对应子包导出的 `Model` 类。
 
     使用时机：
-        实验引擎构造网络前调用，替代旧版 `exp_basic.py` 中启动即导入全部模型的静态字典。
+        实验引擎构造网络前调用。
 
     参数：
         model_name (str): 注册表中的标准模型名称（如 `'DF'`）。

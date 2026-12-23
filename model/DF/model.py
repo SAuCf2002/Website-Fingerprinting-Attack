@@ -76,17 +76,7 @@ class ConvBlock(nn.Module):
 
 
 def _build_feature_extraction() -> nn.Sequential:
-    """构建 DF 四阶段 1D 卷积特征提取主干。
-
-    使用时机：
-        内部辅助函数，由 `Model.__init__` 调用。
-
-    参数：
-        无
-
-    返回：
-        nn.Sequential: 包含 4 个 `ConvBlock`（通道 1→32→64→128→256）的顺序模块。
-    """
+    """构建 DF 四阶段卷积特征提取主干（通道 1→32→64→128→256）。"""
     return nn.Sequential(
         ConvBlock(1, FILTER_CHANNELS[0], 0.1, nn.ELU),
         ConvBlock(FILTER_CHANNELS[0], FILTER_CHANNELS[1], 0.1, nn.ReLU),

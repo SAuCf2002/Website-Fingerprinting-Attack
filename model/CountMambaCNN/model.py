@@ -641,7 +641,7 @@ class Model(nn.Module):
         """整条序列的严格因果 1/1 流式评测封装（自动重置缓存并前推整条序列）。
 
         使用时机：
-            离线评测早期预测曲线（如 `incremental_inference.py`）时调用；
+            离线评测早期预测曲线时调用；
             仅当 `count_attention_pools=(1, 1)`（严格因果模式）时允许进入。
 
         参数：

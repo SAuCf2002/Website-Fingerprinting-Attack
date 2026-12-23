@@ -184,17 +184,7 @@ class Engine:
         )
 
     def _evaluate_val(self) -> EvalResult:
-        """在验证集上执行无梯度评估并返回完整 `EvalResult`。
-
-        使用时机：
-            内部回调，供 `run_train_loop` 与 `validate()` 共用。
-
-        参数：
-            无
-
-        返回：
-            EvalResult: 验证集评估结果快照。
-        """
+        """在验证集上无梯度评估并返回完整 `EvalResult`，供训练循环与 `validate()` 共用。"""
         val_loader = self._data.val_loader
         if val_loader is None:
             raise RuntimeError("validate() requires a VAL dataloader (is_training=True).")

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from run_configs.launcher import COUNT_DEFENSES, ModelLaunchSpec, ParamValue, dataset_ids
 
-# 与 experiments/CountMambaCNN_ATOM18/configs/default.json 对齐的专属训练配置
+# CountMambaCNN 专属训练配置（沿用原实验配方）
 # 手动扫参时，可直接将任意值改为列表（例如 "learning_rate": ["0.0001", "0.0002"]）。
 COUNTMAMBACNN_BASE_ARGS: dict[str, ParamValue] = {
     "model": "CountMambaCNN",

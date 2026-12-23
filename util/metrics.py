@@ -112,17 +112,7 @@ class EvalMetrics(Mapping[str, float]):
 
 
 def _to_numpy(arr) -> np.ndarray:
-    """将 PyTorch Tensor 或类数组对象统一转换为 CPU 上的 NumPy 数组。
-
-    使用时机：
-        内部辅助函数，供指标函数在入口处统一处理 Tensor 与 ndarray 输入。
-
-    参数：
-        arr (torch.Tensor | array-like): 输入张量或数组。
-
-    返回：
-        np.ndarray: 脱离计算图并位于 CPU 的 NumPy 数组。
-    """
+    """将 Tensor 或类数组对象转为 CPU 上的 NumPy 数组。"""
     if isinstance(arr, torch.Tensor):
         return arr.detach().cpu().numpy()
     return np.asarray(arr)

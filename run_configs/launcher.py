@@ -157,34 +157,12 @@ class ModelLaunchSpec:
 
 
 def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
-    """默认命令执行适配器：在项目根目录以 fail-fast 模式调用子进程。
-
-    使用时机：
-        生产运行 `run_model_launcher` 且未注入自定义 `runner` 时使用。
-
-    参数：
-        cmd (list[str]): 完整命令行参数列表（以 Python 解释器开头）。
-        cwd (Path): 子进程工作目录（固定为仓库根目录）。
-
-    返回：
-        subprocess.CompletedProcess[bytes]: 子进程执行结果；非零退出码时抛出 `CalledProcessError`。
-    """
+    """默认命令执行器：在 `cwd` 下启动子进程，非零退出码抛 `CalledProcessError`。"""
     return subprocess.run(cmd, cwd=cwd, check=True)
 
 
 def _split_passthrough_argv(argv: Sequence[str] | None) -> tuple[list[str], list[str]]:
-    """按首个 `--` 分隔启动器参数与透传给 `run.py` 的额外参数。
-
-    使用时机：
-        `run_model_launcher` 解析命令行前调用，确保 `--` 之前仍执行严格的 `argparse` 校验
-        （拼写错误立即报错），而 `--` 之后的参数原样追加给 `run.py`。
-
-    参数：
-        argv (Sequence[str] | None): 待解析参数列表；为 None 时从 `sys.argv[1:]` 读取。
-
-    返回：
-        tuple[list[str], list[str]]: `(launcher_argv, extra_run_argv)` 二元组。
-    """
+    """按首个 `--` 拆成 `(启动器参数, 透传给 run.py 的参数)`；`argv` 为 None 时读 `sys.argv[1:]`。"""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" not in raw_argv:
         return raw_argv, []
@@ -314,18 +292,7 @@ def _is_training_argv(run_argv: Sequence[str]) -> bool:
 
 
 def _derive_stage_checkpoint_path(stage_run_argv: Sequence[str]) -> Path:
-    """复用 `run.build_parser()` 与 `RunWorkspace.from_params()` 确定性推导阶段权重路径。
-
-    使用时机：
-        多阶段启动器在执行（或 `--dry-run` 演练）完上一阶段后，为下一个设置了
-        `chain_from_previous=True` 的阶段计算 `--pretrained_model` 路径。
-
-    参数：
-        stage_run_argv (Sequence[str]): 上一阶段传给 `run.py` 的完整参数列表。
-
-    返回：
-        Path: 上一阶段工作区的确定性 `checkpoint.pth` 路径；若 `itr != 1` 则抛出 `ValueError`。
-    """
+    """由上一阶段命令推导其确定性 `checkpoint.pth` 路径；`itr != 1` 时抛 `ValueError`。"""
     import run as cli_run
 
     parsed = cli_run.build_parser().parse_args(list(stage_run_argv))

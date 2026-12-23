@@ -22,21 +22,7 @@ def _is_no_decay_param(
     param: torch.Tensor,
     explicit_no_decay: set[str],
 ) -> bool:
-    """判断单个参数是否应豁免权重衰减（`weight_decay = 0.0`）。
-
-    使用时机：
-        内部辅助函数，由 `build_param_groups` 遍历每个可训练参数时调用。
-        遵循主流深度学习约定：模型 `no_weight_decay()` 声明参数、偏置、1D 参数（含位置/缩放向量）、
-        归一化层参数及显式标记参数不做权重衰减。
-
-    参数：
-        name (str): 参数在模型中的完整名称（如 `'stages.0.norm.weight'`）。
-        param (torch.Tensor): 参数张量本身。
-        explicit_no_decay (set[str]): 模型通过 `no_weight_decay()` 声明的免衰减参数名集合。
-
-    返回：
-        bool: True 表示豁免权重衰减（设为 `0.0`），False 表示施加常规 `weight_decay`。
-    """
+    """判断参数是否免权重衰减：模型声明、偏置、1D 参数、归一化层参数及显式标记参数返回 True。"""
     # 支持模型通过 no_weight_decay() 或 param._no_weight_decay = True 显式声明免衰减
     if name in explicit_no_decay or name.rsplit(".", 1)[-1] in explicit_no_decay:
         return True

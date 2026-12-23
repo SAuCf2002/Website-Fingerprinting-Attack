@@ -1,7 +1,7 @@
 """ARES Top-M 稀疏多头自注意力编码器（纯 PyTorch 实现，零 timm 依赖）。
 
 遵循 ADR-0001 与架构守卫约束：内置轻量纯 PyTorch `DropPath` 与 `Mlp`（保留 `fc1`/`fc2`
-属性名以兼容旧版权重结构），并采用 `nn.init.trunc_normal_` 替代 `timm.layers`。
+属性名以兼容旧版权重结构），初始化使用 `nn.init.trunc_normal_`，不依赖 `timm`。
 """
 from __future__ import annotations
 
