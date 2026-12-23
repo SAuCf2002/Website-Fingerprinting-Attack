@@ -101,6 +101,7 @@ def write_h5_split(
     X: np.ndarray,
     y: np.ndarray,
     last_indexs: np.ndarray | None = None,
+    native_last_indexs: np.ndarray | None = None,
 ) -> None:
     """在指定路径写入单个合成 HDF5 Model Feature Dataset 划分文件。
 
@@ -108,7 +109,9 @@ def write_h5_split(
         path (Path): 目标 `.h5` 文件路径（如 `TRAIN.h5`）。
         X (np.ndarray): 特征张量，形状 `(N, L, C)`，会被转换为 `float32`。
         y (np.ndarray): 标签数组（单标签 `(N,)` 或多标签 `(N, num_class)`）。
-        last_indexs (np.ndarray | None): 可选有效前缀末位闭区间索引 `(N,)`。
+        last_indexs (np.ndarray | None): 可选 `(N,)`，按原 dtype 写入：整数为 Valid Extent
+            列下标，浮点为原生缓存的 Observation End Time（秒）。
+        native_last_indexs (np.ndarray | None): 可选原生缓存的 Valid Extent 列下标 `(N,)`。
 
     返回：
         None
@@ -117,7 +120,9 @@ def write_h5_split(
         handle.create_dataset("X", data=X.astype(np.float32))
         handle.create_dataset("y", data=y)
         if last_indexs is not None:
-            handle.create_dataset("last_indexs", data=last_indexs.astype(np.int64))
+            handle.create_dataset("last_indexs", data=last_indexs)
+        if native_last_indexs is not None:
+            handle.create_dataset("native_last_indexs", data=native_last_indexs)
 
 
 def create_synthetic_dataset(
