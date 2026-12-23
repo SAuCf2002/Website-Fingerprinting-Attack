@@ -181,7 +181,7 @@ def test_gradient_accumulation_and_validation_guards(tmp_path: Path) -> None:
     empty_batch_cfg = _make_test_config(dataset_dir, model="TinyLinear", batch_size=10)
     with Engine(empty_batch_cfg, model_factory=_TinyLinearModel) as engine:
         with pytest.raises(RuntimeError, match="0 batches"):
-            engine.train(workspace)
+            engine.train(workspace, resumed=False)
 
 
 def test_non_finite_train_loss_and_gradient_are_skipped(tmp_path: Path) -> None:
@@ -238,7 +238,7 @@ def test_non_finite_validation_loss_stops_training_early(tmp_path: Path) -> None
 
     with Engine(config, model_factory=NanEvalModel) as engine:
         with pytest.raises(RuntimeError, match="没有存出任何权重"):
-            engine.train(workspace)
+            engine.train(workspace, resumed=False)
     assert not workspace.checkpoint_path.exists()
 
 

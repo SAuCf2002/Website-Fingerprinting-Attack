@@ -345,6 +345,15 @@ def test_multistage_launcher_chains_deterministic_checkpoint_in_dry_run_and_exec
     )
     assert [run.build_parser().parse_args(cmd[2:]).pretrained_model for cmd in eval_cmds] == [None, None]
 
+    # 经 `--` 透传的 --is_training False 同样不得串联
+    passthrough_cmds: list[list[str]] = []
+    run_model_launcher(
+        spec,
+        ["--suite", "demo", "--checkpoint_root", str(ckpt_root), "--", "--is_training", "False"],
+        runner=lambda cmd, _cwd: passthrough_cmds.append(cmd),
+    )
+    assert [run.build_parser().parse_args(cmd[2:]).pretrained_model for cmd in passthrough_cmds] == [None, None]
+
     # 3. 串联阶段遇到 --itr > 1 快速报错；首阶段设置 chain_from_previous=True 在构造期即报错
     with pytest.raises(ValueError, match="itr=1"):
         run_model_launcher(

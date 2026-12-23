@@ -38,7 +38,8 @@ class LaunchStageSpec:
         args (Mapping[str, str]): 本阶段覆盖 `base_args` 的 `run.py` 参数映射。
         model_args (Mapping[str, str]): 本阶段覆盖或追加的 `--model_arg` 键值映射。
         chain_from_previous (bool): 是否自动将上一阶段的确定性 `RunWorkspace.checkpoint_path`
-            通过 `--pretrained_model` 注入本阶段命令，默认 `False`（首阶段禁止设为 `True`）。
+            通过 `--pretrained_model` 注入本阶段命令，默认 `False`（首阶段禁止设为 `True`）；
+            仅训练运行串联，纯评估时各阶段读自己工作区的权重。
         description_suffix (str | None): 可选自定义描述后缀；`None` 时默认使用 `name`，
             传入空字符串 `""` 时不追加后缀。
     """
@@ -249,6 +250,13 @@ def _build_run_argv(
     return argv
 
 
+def _is_training_argv(run_argv: Sequence[str]) -> bool:
+    """按 `run.py` 解析规则判断最终命令是否为训练运行。"""
+    import run as cli_run
+
+    return bool(cli_run.build_parser().parse_args(list(run_argv)).is_training)
+
+
 def _derive_stage_checkpoint_path(stage_run_argv: Sequence[str]) -> Path:
     """复用 `run.build_parser()` 与 `RunWorkspace.from_params()` 确定性推导阶段权重路径。
 
@@ -350,20 +358,15 @@ def run_model_launcher(
                     stage_params = resolved_params
                     stage_model_args = resolved_model_args
                     desc = base_desc
-                    chained_ckpt: str | None = None
+                    chains = False
                 else:
                     stage_params = {**resolved_params, **stage.args}
                     stage_model_args = {**resolved_model_args, **stage.model_args}
                     suffix = stage.name if stage.description_suffix is None else stage.description_suffix
                     desc = f"{base_desc}_{suffix}" if suffix else base_desc
-                    chained_ckpt = (
-                        str(_derive_stage_checkpoint_path(prev_stage_argv))
-                        # 纯评估时各阶段读自己工作区的权重，只有训练才串联上一阶段
-                        if args.is_training and stage.chain_from_previous and prev_stage_argv is not None
-                        else None
-                    )
+                    chains = stage.chain_from_previous
 
-                run_argv = _build_run_argv(
+                stage_kwargs: dict = dict(
                     base_params=stage_params,
                     model_args=stage_model_args,
                     dataset_id=dataset_id,
@@ -374,8 +377,12 @@ def run_model_launcher(
                     checkpoint_root=args.checkpoint_root,
                     output_root=args.output_root,
                     extra_run_argv=extra_run_argv,
-                    pretrained_model=chained_ckpt,
                 )
+                run_argv = _build_run_argv(**stage_kwargs)
+                # 是否训练以最终命令为准（`--` 透传可覆盖启动器参数）；纯评估时各阶段读自己的权重
+                if chains and prev_stage_argv is not None and _is_training_argv(run_argv):
+                    chained_ckpt = str(_derive_stage_checkpoint_path(prev_stage_argv))
+                    run_argv = _build_run_argv(**stage_kwargs, pretrained_model=chained_ckpt)
                 prev_stage_argv = run_argv
                 cmd = [sys.executable, run_script, *run_argv]
                 cmd_str = " ".join(shlex.quote(part) for part in cmd)

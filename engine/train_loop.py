@@ -45,7 +45,7 @@ def run_train_loop(
     validate_fn: Callable[[], EvalResult],
     config: EngineConfig,
     workspace: RunWorkspace,
-    resumed: bool = False,
+    resumed: bool,
 ) -> TrainStats:
     """执行单循环训练流程并在结束时将验证集最优权重以 `strict=True` 重载回模型。
 
@@ -61,7 +61,8 @@ def run_train_loop(
         resumed (bool): 模型是否已载入工作区现有权重续训；是则先在验证集评分作为早停基线。
 
     返回：
-        TrainStats: 包含最终训练/验证损失、最佳验证集指标、总耗时与实际完成轮数的不可变快照。
+        TrainStats: 包含最终训练/验证损失、最佳验证集指标、总耗时、实际完成轮数与提前中止原因的不可变快照。
+            续训权重验证结果非有限，或本次没有任何可用权重时抛出 `RuntimeError`。
     """
     train_config = config.train
     if train_config is None:

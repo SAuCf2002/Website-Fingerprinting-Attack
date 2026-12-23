@@ -9,10 +9,10 @@ _VALID_LRADJ = ("cosine", "constant")
 
 
 class EarlyStopping:
-    """基于验证集核心指标（越大越优，如 F1 / AP@K）的早停与最佳权重保存器。
+    """基于验证集核心指标（越大越优，如 F1 / AP@K）的早停监控器（只判断分数是否提升，不存取权重）。
 
     使用时机：
-        训练循环初始化时实例化，并在每个 epoch 验证结束后调用 `early_stopping(val_score, model, ckpt_path)`。
+        训练循环初始化时实例化，并在每个 epoch 验证结束后调用 `early_stopping(val_score)`，返回 True 时由调用方保存权重。
         当监控指标连续 `patience` 轮未超过 `best_score + delta` 时，将 `self.early_stop` 置为 True 通知训练提前终止。
     """
 
@@ -30,8 +30,8 @@ class EarlyStopping:
             patience (int): 允许验证指标连续无提升的最大轮数，必须 >= 1，默认 10。
             delta (float): 判定为“有效提升”的最小增量阈值，默认 0.0。
             metric_name (str): 监控指标名称（仅用于日志打印，如 `'F1'` 或 `'AP@2'`）。
-            best_score (float | None): 可选的初始最佳分数（续训时传入历史最佳指标以防覆盖更优权重）。
-            verbose (bool): 为 True 时在每次保存最佳权重时打印提升详情。
+            best_score (float | None): 可选的初始最佳分数（续训时传入加载权重当场在验证集上的分数）。
+            verbose (bool): 为 True 时在每次刷新最佳分数时打印提升详情。
 
         返回：
             None

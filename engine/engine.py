@@ -143,7 +143,7 @@ class Engine:
         self,
         workspace: RunWorkspace,
         *,
-        resumed: bool = False,
+        resumed: bool,
     ) -> TrainStats:
         """执行训练主循环并返回不可变 `TrainStats`，结束时重载验证集最优权重。
 
@@ -155,7 +155,7 @@ class Engine:
             resumed (bool): 模型是否已载入工作区现有权重续训。
 
         返回：
-            TrainStats: 包含最终训练/验证损失、总耗时与实际完成轮数的不可变快照。
+            TrainStats: 包含最终训练/验证损失、总耗时、实际完成轮数与提前中止原因的不可变快照。
         """
         train_loader = self._data.train_loader
         val_loader = self._data.val_loader

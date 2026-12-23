@@ -152,6 +152,16 @@ def _finite_float_or_none(value: object) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
+def _metrics_payload(metrics: EvalMetrics) -> dict[str, Any]:
+    """训练状态文件与 Evaluation Record 共用的指标字段。"""
+    return {
+        "num_tabs": metrics.num_tabs,
+        "primary_metric": metrics.primary_metric_name,
+        "test_primary_score": _finite_float_or_none(metrics.primary_score),
+        "test_metrics": {key: _finite_float_or_none(val) for key, val in metrics.items()},
+    }
+
+
 def _get_file_size_mb(file_path: str | os.PathLike[str] | None) -> float | None:
     """获取指定权重文件的磁盘占用大小（单位：MB）。
 
@@ -176,7 +186,7 @@ def format_report(summary: RunSummary, *, timestamp: str | None = None) -> str:
     """将 `RunSummary` 渲染为标准文本评估报告（纯函数，无磁盘 I/O）。
 
     使用时机：
-        由 `RunWorkspace.record_result()` 调用生成落盘文本，也可在测试中直接校验格式。
+        由 `RunWorkspace.record_result()` / `record_evaluation()` 调用生成落盘文本，也可在测试中直接校验格式。
 
     参数：
         summary (RunSummary): 实验汇总数据快照。
@@ -220,7 +230,7 @@ def _print_result(summary: RunSummary) -> None:
     """在终端打印测试集评估指标、模型参数量与权重文件大小。
 
     使用时机：
-        内部辅助函数，由 `RunWorkspace.record_result()` 调用。
+        内部辅助函数，由 `RunWorkspace.record_result()` / `record_evaluation()` 调用。
 
     参数：
         summary (RunSummary): 实验汇总数据快照。
@@ -269,11 +279,14 @@ class BestCheckpoint:
         """
         workspace = self._workspace
         workspace.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        # 先完整写到临时文件再原子替换：写入失败或中断时旧权重与旧报告保持原样
+        staging = workspace.checkpoint_path.with_suffix(".pth.tmp")
+        torch.save(model.state_dict(), staging)
         if not self._overwritten:
             workspace.report_path.unlink(missing_ok=True)
             workspace.state_path.unlink(missing_ok=True)
             self._overwritten = True
-        torch.save(model.state_dict(), workspace.checkpoint_path)
+        os.replace(staging, workspace.checkpoint_path)
         self._available = True
 
     def load_state_dict(self, map_location: str | torch.device) -> OrderedDict[str, torch.Tensor]:
@@ -557,13 +570,8 @@ class RunWorkspace:
             "schema_version": 1,
             "setting": summary.setting,
             "timestamp": timestamp,
-            "num_tabs": summary.metrics.num_tabs,
-            "primary_metric": summary.metrics.primary_metric_name,
+            **_metrics_payload(summary.metrics),
             "best_val_score": _finite_float_or_none(summary.best_val_score),
-            "test_primary_score": _finite_float_or_none(summary.metrics.primary_score),
-            "test_metrics": {
-                key: _finite_float_or_none(val) for key, val in summary.metrics.items()
-            },
             "train_loss": _finite_float_or_none(summary.train_loss),
             "vali_loss": _finite_float_or_none(summary.vali_loss),
             "total_train_time": _finite_float_or_none(summary.total_train_time),
@@ -605,12 +613,7 @@ class RunWorkspace:
                 "timestamp": timestamp,
                 "time_percent": time_percent,
                 "checkpoint": checkpoint,
-                "num_tabs": summary.metrics.num_tabs,
-                "primary_metric": summary.metrics.primary_metric_name,
-                "test_primary_score": _finite_float_or_none(summary.metrics.primary_score),
-                "test_metrics": {
-                    key: _finite_float_or_none(val) for key, val in summary.metrics.items()
-                },
+                **_metrics_payload(summary.metrics),
                 "num_params": summary.num_params,
             },
         )
