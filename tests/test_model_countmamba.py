@@ -247,7 +247,8 @@ def test_countmamba_single_label_streaming_step_outputs() -> None:
 
     # 非法调用契约校验
     with pytest.raises(ValueError, match="return_state=True"):
-        model.step(x[:, :6], state=state)
+        # 故意构造重载外的非法组合，验证运行时校验
+        model.step(x[:, :6], state=state)  # type: ignore[call-overload]
     with pytest.raises(ValueError, match="batch/device/dtype"):
         model.step(torch.randn(1, 6, 8), state=state, return_state=True)
     with pytest.raises(ValueError, match="batch/device/dtype"):

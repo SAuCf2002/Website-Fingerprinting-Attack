@@ -328,9 +328,13 @@ class ParallelBlock(nn.Module):
 class _MambaStepBlock(Protocol):
     """流式 Mamba3 块最小结构协议（供 `ParallelBlock.step` 静态类型收窄，兼容替身块）。"""
 
-    def allocate_step_cache(self, batch_size: int) -> Any: ...
+    def allocate_step_cache(self, batch_size: int) -> Any:
+        """按批次大小分配单步递推缓存。"""
+        ...
 
-    def step(self, u_t: torch.Tensor, state: Any) -> tuple[torch.Tensor, Any]: ...
+    def step(self, u_t: torch.Tensor, state: Any) -> tuple[torch.Tensor, Any]:
+        """消费一个时间步，返回 `(输出, 更新后的缓存)`。"""
+        ...
 
 
 class Model(nn.Module):
