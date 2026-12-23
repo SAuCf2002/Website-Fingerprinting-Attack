@@ -92,6 +92,8 @@ def make_engine_config(
         num_workers=0,
         use_amp=False,
         prewarm_cache=False,
+        test_time_percent=100.0,
+        time_index_dir=None,
         dump_probs_path=None,
         train=train_cfg,
     )
@@ -112,8 +114,8 @@ def write_h5_split(
         X (np.ndarray): 特征张量，形状 `(N, L, C)`，会被转换为 `float32`。
         y (np.ndarray): 标签数组（单标签 `(N,)` 或多标签 `(N, num_class)`）。
         last_indexs (np.ndarray | None): 可选 `(N,)`，按原 dtype 写入：整数为 Valid Extent
-            列下标，浮点为原生缓存的 Observation End Time（秒）。
-        native_last_indexs (np.ndarray | None): 可选原生缓存的 Valid Extent 列下标 `(N,)`。
+            列下标，浮点为原生数据集的 Observation End Time（秒）。
+        native_last_indexs (np.ndarray | None): 可选原生数据集的 Valid Extent 列下标 `(N,)`。
 
     返回：
         None
@@ -136,14 +138,14 @@ def write_atom18_split(
 ) -> None:
     """写入单个合成 ATOM18 划分文件及其逐包信息。
 
-    缓存矩阵的非空列统一填充常量哨兵值（不是真实统计量），便于区分"沿用缓存"与"重算"。
+    特征矩阵的非空列统一填充常量哨兵值（不是真实统计量），便于区分"沿用存储值"与"重算"。
 
     参数：
         path (Path): 特征 `.h5` 目标路径。
         traces (list[list[tuple[float, float]]]): 每条 trace 按时间升序的 `(时间戳秒, 带符号长度)`。
         time_index_path (Path | None): 为 None 时逐包信息内嵌于特征文件（有防御数据的存放方式），
             否则写入该独立索引文件（无防御数据的存放方式）。
-        fills (list[float] | None): 各样本缓存非空列的哨兵值；None 表示 `9 + 样本下标`。
+        fills (list[float] | None): 各样本非空列的哨兵值；None 表示 `9 + 样本下标`。
 
     返回：
         None
@@ -192,7 +194,7 @@ def write_atom18_split(
             handle.create_dataset("source_trace_id", data=ids)
 
 
-# 原生特征缓存逐包 `events` 的字段布局（与原版缓存一致）
+# 原生 Model Feature Dataset 逐包 `events` 的字段布局（与原版一致）
 DIRECTION_EVENTS = np.dtype([("raw_time", "<f8"), ("direction", "i1")])
 COUNT_MATRIX_EVENTS = np.dtype(
     [("raw_time", "<f8"), ("native_bin", "<u2"), ("code", "u1"), ("cluster_count", "<u2"), ("length", "<f4")]
@@ -206,16 +208,16 @@ def write_native_split(
     events_dtype: np.dtype,
     sample_shape: tuple[int, int],
 ) -> None:
-    """写入单个合成原生特征缓存划分文件（逐包 `events` 内嵌）。
+    """写入单个合成原生数据集划分文件（逐包 `events` 内嵌）。
 
-    缓存矩阵统一填充哨兵值 7（不是真实特征），便于区分"沿用缓存"与"按可见包重建"。
+    特征矩阵统一填充哨兵值 7（不是真实特征），便于区分"沿用存储值"与"按可见包重建"。
 
     参数：
         path (Path): 目标 `.h5` 文件路径。
         traces (list[list[tuple[float, float]]]): 每条 trace 按原始文件顺序的 `(时间戳秒, 带符号长度)`；
             时间戳允许乱序。
         events_dtype (np.dtype): `events` 的字段布局；`direction`/`length` 字段由带符号长度填写。
-        sample_shape (tuple[int, int]): 单条缓存矩阵形状。
+        sample_shape (tuple[int, int]): 单条特征矩阵形状。
 
     返回：
         None

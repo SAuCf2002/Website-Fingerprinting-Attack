@@ -1,4 +1,4 @@
-"""原生特征缓存的时间前缀：用内嵌逐包 `events` 重建样本。
+"""原生 Model Feature Dataset 的时间前缀：用内嵌逐包 `events` 重建样本。
 
 表示由 `events` 的字段与单样本形状识别。截止时间按原始 `float64` 时间戳计算，可见包保持
 原始文件顺序（时间戳允许乱序），再按该表示的原生变换重建整条样本。
@@ -17,6 +17,7 @@ from data_provider.time_prefix.base import (
     TimePrefix,
     attr_text,
     check_record_counts,
+    cutoff_time,
 )
 from data_provider.time_prefix.count_matrix import COUNT_MATRIX_SHAPE, count_matrix
 
@@ -42,34 +43,40 @@ _REPRESENTATIONS: dict[tuple[frozenset[str], tuple[int, ...]], _Rebuild] = {
 
 
 class _EventTimePrefix(TimePrefix):
-    """按可见包整条重建的原生缓存读取器。"""
+    """按可见包整条重建的原生数据集读取器。"""
 
     def __init__(
-        self, source_path: Path, rebuild: _Rebuild, minimum: np.ndarray, maximum: np.ndarray, counts: np.ndarray
+        self,
+        source_path: Path,
+        rebuild: _Rebuild,
+        first_times: np.ndarray,
+        last_times: np.ndarray,
+        counts: np.ndarray,
     ) -> None:
-        """保存重建函数与逐样本时间范围、包数。"""
+        """保存重建函数与逐样本的首末包时间、包数。"""
         super().__init__(source_path)
         self._rebuild = rebuild
-        self._minimum, self._maximum, self._counts = minimum, maximum, counts
+        self._first_times, self._last_times, self._counts = first_times, last_times, counts
 
     def _truncate(
         self, source: Any, index: int, feature: np.ndarray, full_extent: int, time_percent: float
     ) -> tuple[np.ndarray, int]:
         """挑出截止时间内的包并重建。"""
         events = source["events"][index, : int(self._counts[index])]
-        minimum, maximum = float(self._minimum[index]), float(self._maximum[index])
-        cutoff = minimum + (time_percent / 100.0) * (maximum - minimum)
+        cutoff = cutoff_time(
+            float(self._first_times[index]), float(self._last_times[index]), time_percent
+        )
         return self._rebuild(events[events["raw_time"] <= cutoff])
 
 
 def open_event_time_prefix(feature_path: Path) -> TimePrefix:
-    """校验原生缓存并返回读取器。
+    """校验原生数据集并返回读取器。
 
     使用时机：
-        `open_time_prefix` 发现特征缓存带 `events` 数据集时调用。
+        `open_time_prefix` 发现数据文件带 `events` 时调用。
 
     参数：
-        feature_path (Path): 原生特征缓存划分文件；须含 `events`、`record_counts`、
+        feature_path (Path): 原生数据集划分文件；须含 `events`、`record_counts`、
             `min_times` 与 `last_indexs`（此处为 Observation End Time，秒）。
 
     返回：
@@ -97,8 +104,8 @@ def open_event_time_prefix(feature_path: Path) -> TimePrefix:
                 f"{feature_path}: time truncation cannot rebuild this representation "
                 f"(events fields {sorted(fields)}, events shape {events.shape}, sample shape {shape})."
             )
-        minimum, maximum, counts = (np.asarray(features[key][:]) for key in required_keys)
-    if any(values.shape != (n,) for values in (minimum, maximum, counts)):
+        first_times, last_times, counts = (np.asarray(features[key][:]) for key in required_keys)
+    if any(values.shape != (n,) for values in (first_times, last_times, counts)):
         raise ValueError(f"{feature_path}: per-sample time metadata must have length {n}.")
     check_record_counts(counts, feature_path)
-    return _EventTimePrefix(feature_path, rebuild, minimum, maximum, counts)
+    return _EventTimePrefix(feature_path, rebuild, first_times, last_times, counts)

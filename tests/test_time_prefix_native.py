@@ -1,4 +1,4 @@
-"""原生特征缓存（逐包 `events` 内嵌）的读取时时间截断契约测试。
+"""原生 Model Feature Dataset（逐包 `events` 内嵌）的读取时时间截断契约测试。
 
 期望值全部按协议手工推算，不复用被测实现的计算方式。
 """
@@ -11,7 +11,7 @@ import pytest
 import torch
 from conftest import COUNT_MATRIX_EVENTS, DIRECTION_EVENTS, write_native_split
 
-from data_provider import FeatureDataset
+from data_provider import RANDOM_PREFIX, FeatureDataset, TimeSelection
 from util.runtime import set_seed
 
 # (时间戳秒, 带符号长度)，按原始文件顺序；时间戳乱序
@@ -19,7 +19,7 @@ DIRECTION_TRACE = [(0.0, 100.0), (3.0, -100.0), (1.0, -100.0), (10.0, 100.0)]
 
 
 def _write_direction(root: Path) -> None:
-    """写入方向序列缓存。"""
+    """写入方向序列数据集。"""
     write_native_split(
         root / "TEST.h5", [DIRECTION_TRACE], events_dtype=DIRECTION_EVENTS, sample_shape=(5000, 1)
     )
@@ -30,7 +30,7 @@ def test_direction_prefix_keeps_visible_packets_in_original_order(tmp_path: Path
     _write_direction(tmp_path)
 
     for percent, expected in ((35, [1, -1, -1]), (20, [1, -1])):
-        with FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=percent) as dataset:
+        with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(percent), time_index_dir=None) as dataset:
             feature, _, mask = dataset[0]
         x = feature.numpy()[:, 0]
         np.testing.assert_array_equal(x[: len(expected)], expected)
@@ -39,7 +39,7 @@ def test_direction_prefix_keeps_visible_packets_in_original_order(tmp_path: Path
 
 
 def _write_count_matrix(root: Path, traces: list[list[tuple[float, float]]], split: str = "TEST") -> None:
-    """写入计数矩阵缓存。"""
+    """写入计数矩阵数据集。"""
     write_native_split(
         root / f"{split}.h5", traces, events_dtype=COUNT_MATRIX_EVENTS, sample_shape=(2700, 8)
     )
@@ -47,7 +47,7 @@ def _write_count_matrix(root: Path, traces: list[list[tuple[float, float]]], spl
 
 def _read(root: Path, percent: float, index: int = 0) -> tuple[np.ndarray, int]:
     """读取一条截断样本，返回矩阵与 Valid Extent。"""
-    with FeatureDataset(root_path=root, flag="TEST", time_percent=percent) as dataset:
+    with FeatureDataset(root_path=root, flag="TEST", time_selection=TimeSelection(percent), time_index_dir=None) as dataset:
         feature, _, mask = dataset[index]
     extent = int(mask.sum()) - 1
     assert mask[: extent + 1].all()
@@ -126,8 +126,8 @@ def test_count_matrix_bins_timestamps_in_float32(tmp_path: Path) -> None:
     [(DIRECTION_EVENTS, (5000, 1)), (COUNT_MATRIX_EVENTS, (2700, 8))],
     ids=["direction", "count_matrix"],
 )
-def test_full_length_reads_the_cache(tmp_path: Path, events_dtype: np.dtype, shape: tuple[int, int]) -> None:
-    """p=100 直接使用缓存特征与缓存的 Valid Extent。"""
+def test_full_length_reads_stored_features(tmp_path: Path, events_dtype: np.dtype, shape: tuple[int, int]) -> None:
+    """p=100 直接使用存储的特征与 Valid Extent。"""
     write_native_split(tmp_path / "TEST.h5", [ORDERED_TRACE], events_dtype=events_dtype, sample_shape=shape)
 
     feature, extent = _read(tmp_path, 100)
@@ -141,16 +141,17 @@ def test_full_length_reads_the_cache(tmp_path: Path, events_dtype: np.dtype, sha
     [(DIRECTION_EVENTS, (5000, 1)), (COUNT_MATRIX_EVENTS, (2700, 8))],
     ids=["direction", "count_matrix"],
 )
-def test_random_prefix_on_native_caches_is_reproducible(
+def test_random_prefix_on_native_datasets_is_reproducible(
     tmp_path: Path, events_dtype: np.dtype, shape: tuple[int, int]
 ) -> None:
-    """训练期随机截断在两类原生缓存上每次重新抽取，且由种子复现。"""
+    """训练期随机截断在两类原生数据集上每次重新抽取，且由种子复现。"""
     trace = [(float(second), 100.0) for second in range(101)]
     write_native_split(tmp_path / "TRAIN.h5", [trace], events_dtype=events_dtype, sample_shape=shape)
 
     def reads() -> list[torch.Tensor]:
+        """固定种子后连续读取 20 次，返回各次的掩码。"""
         set_seed(5)
-        with FeatureDataset(root_path=tmp_path, flag="TRAIN", random_time_prefix=True) as dataset:
+        with FeatureDataset(root_path=tmp_path, flag="TRAIN", time_selection=RANDOM_PREFIX, time_index_dir=None) as dataset:
             return [dataset[0][2] for _ in range(20)]
 
     first, second = reads(), reads()
@@ -169,16 +170,23 @@ def test_random_prefix_on_native_caches_is_reproducible(
     ids=["load_histogram", "offset_times"],
 )
 def test_unsupported_event_representations_are_rejected(tmp_path: Path, events_dtype: np.dtype) -> None:
-    """其他原生缓存的 events 布局直接报错，不退回按列截断。"""
+    """其他原生数据集的 events 布局直接报错，不退回按列截断。"""
     write_native_split(tmp_path / "TEST.h5", [ORDERED_TRACE], events_dtype=events_dtype, sample_shape=(1800, 2))
 
     with pytest.raises(ValueError, match="cannot rebuild"):
-        FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50)
+        FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=None)
 
 
-def test_separate_time_index_is_rejected_for_embedded_events(tmp_path: Path) -> None:
-    """原生缓存自带逐包信息，同时指定独立索引属于误用。"""
+def test_time_index_dir_is_ignored_for_embedded_events(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """原生数据集自带逐包信息，同时指定独立索引目录时使用内嵌信息并提示。"""
     _write_direction(tmp_path)
 
-    with pytest.raises(ValueError, match="time index"):
-        FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50, time_index_dir=tmp_path)
+    with FeatureDataset(
+        root_path=tmp_path, flag="TEST", time_selection=TimeSelection(35), time_index_dir=tmp_path / "index"
+    ) as dataset:
+        _, _, mask = dataset[0]
+
+    assert int(mask.sum()) == 3
+    assert "ignoring --time_index_dir" in capsys.readouterr().out

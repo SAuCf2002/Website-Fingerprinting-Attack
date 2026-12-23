@@ -2,7 +2,7 @@
 
 本模块仅负责从已离线构建好的分块 `.h5` Model Feature Dataset 读取张量样本，
 不执行任何磁盘写入、防御模拟或命令行参数反向修改。按时间百分比读取时的前缀截断
-（ADR-0005，固定百分比或训练期逐次随机抽取）只在内存中进行，从不回写。
+（ADR-0005，选取方式见 `TimeSelection`）只在内存中进行，从不回写。
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from data_provider.time_prefix import TimePrefix, draw_train_time_percent, open_time_prefix
+from data_provider.time_prefix import TimePrefix, TimeSelection, open_time_prefix
 
 # 支持的划分名规范化映射（外部可传 VAL/VALID/TRAIN/TEST 等大小写形式）
 _SPLIT_ALIASES: dict[str, str] = {
@@ -164,7 +164,7 @@ class FeatureDataset(Dataset):
     使用时机：
         训练、验证和测试阶段按需逐块读取已离线生成好的分块 `.h5` 特征数据集
         （含 `X`、`y`，以及给出 Valid Extent 的 `native_last_indexs` 或整数 `last_indexs`；
-        原生特征缓存的 `last_indexs` 是 Observation End Time，此时只读 `native_last_indexs`）。
+        原生数据集的 `last_indexs` 是 Observation End Time，此时只读 `native_last_indexs`）。
         支持上下文管理器或显式 `close()` 释放 HDF5 文件句柄，并兼容多进程 DataLoader。
     """
 
@@ -175,9 +175,8 @@ class FeatureDataset(Dataset):
         max_samples: int | float | None = None,
         *,
         layout: TensorLayout = MTAF_LAYOUT,
-        time_percent: float | None = None,
-        time_index_dir: str | os.PathLike[str] | None = None,
-        random_time_prefix: bool = False,
+        time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
     ) -> None:
         """初始化只读 HDF5 特征数据集并提取显式 `DatasetMetadata`。
 
@@ -187,17 +186,15 @@ class FeatureDataset(Dataset):
             max_samples (int | float | None): 可选只读样本截断上限（`None` 为全量，
                 `(0, 1]` 浮点为比例，`> 1` 为绝对条数）。
             layout (TensorLayout): 特征张量 `X` 的维度布局描述，默认 3D `MTAF_LAYOUT`。
-            time_percent (float | None): 按 Exact Raw-Time Prefix Protocol 保留的时长百分比
-                `(0, 100]`；`None` 或 100 表示直接使用缓存特征。
+            time_selection (TimeSelection): 本划分的时间前缀选取方式（全长、固定百分比或逐次
+                随机抽取）。
             time_index_dir (str | os.PathLike[str] | None): 独立逐包索引目录；`None` 表示
-                逐包信息内嵌于特征缓存。仅在需要时间截断时读取。
-            random_time_prefix (bool): 训练期随机时间前缀：每次读取样本都在 10%–100% 内重新
-                抽取百分比并截断；不能与 `time_percent` 同时指定。
+                逐包信息内嵌于数据文件。仅在需要时间截断且数据文件不内嵌时读取。
 
         返回：
             None: 若目录中不存在对应的 `.h5` 文件抛出 `FileNotFoundError`；若张量维度不符，
                 或 Valid Extent 缺失、非整数、越界，则关闭句柄并抛出 `ValueError`。
-                要求时间截断但 `time_percent` 越界或缺少可用的逐包信息时同样报错。
+                要求时间截断但缺少可用的逐包信息时同样报错。
         """
         self.root_path = Path(root_path)
         self.flag = normalize_split_flag(flag)
@@ -207,14 +204,9 @@ class FeatureDataset(Dataset):
         self._X: Any = None
         self._y: np.ndarray
         self._valid_extents: np.ndarray
-        self._time_percent = time_percent
-        self._random_time_prefix = random_time_prefix
+        self._time_selection = time_selection
         self._time_prefix: TimePrefix | None = None
 
-        if time_percent is not None and not 0 < time_percent <= 100:
-            raise ValueError(f"time_percent must lie in (0, 100], got {time_percent}.")
-        if random_time_prefix and time_percent is not None:
-            raise ValueError("random_time_prefix draws its own percentage; do not pass time_percent.")
         if not self._h5_path.is_file():
             raise FileNotFoundError(
                 f"Model Feature Dataset not found: expected {self._h5_path}."
@@ -222,7 +214,7 @@ class FeatureDataset(Dataset):
 
         h5_file, x_dataset = self._ensure_h5_open()
         y_all = np.asarray(h5_file["y"][:])
-        # 原生特征缓存的 last_indexs 是 Observation End Time，Valid Extent 另存于 native_last_indexs
+        # 原生数据集的 last_indexs 是 Observation End Time，Valid Extent 另存于 native_last_indexs
         extent_key = "native_last_indexs" if "native_last_indexs" in h5_file else "last_indexs"
         if extent_key not in h5_file:
             self.close()
@@ -276,7 +268,7 @@ class FeatureDataset(Dataset):
         self._y = y_all[: self._num_samples]
         self._valid_extents = extent_all[: self._num_samples]
 
-        if random_time_prefix or (time_percent is not None and time_percent < 100):
+        if time_selection.truncates:
             index_dir = None if time_index_dir is None else Path(time_index_dir)
             try:
                 self._time_prefix = open_time_prefix(self._h5_path, index_dir)
@@ -314,13 +306,13 @@ class FeatureDataset(Dataset):
         """本数据集读取时会访问的全部文件。
 
         使用时机：
-            `FeatureDataBundle` 做缓存预热前收集文件清单。
+            `FeatureDataBundle` 做页缓存预热前收集文件清单。
 
         参数：
             无
 
         返回：
-            tuple[Path, ...]: 特征缓存，以及时间截断所用的独立逐包索引（若有）。
+            tuple[Path, ...]: 数据划分文件，以及时间截断所用的独立逐包索引（若有）。
         """
         if self._time_prefix is None or self._time_prefix.source_path == self._h5_path:
             return (self._h5_path,)
@@ -382,8 +374,7 @@ class FeatureDataset(Dataset):
         raw_x = np.array(x_dataset[index], dtype=np.float32, copy=True)
         extent = int(self._valid_extents[index])
         if self._time_prefix is not None:
-            percent = draw_train_time_percent() if self._random_time_prefix else self._time_percent
-            assert percent is not None  # 构造期保证：固定截断必带百分比
+            percent = self._time_selection.percent_for_read()
             raw_x, extent = self._time_prefix.apply(index, raw_x, extent, percent)
         feature = torch.from_numpy(raw_x)
 
@@ -442,9 +433,8 @@ class HolmesTAFDataset(FeatureDataset):
         flag: str = "TRAIN",
         max_samples: int | float | None = None,
         *,
-        time_percent: float | None = None,
-        time_index_dir: str | os.PathLike[str] | None = None,
-        random_time_prefix: bool = False,
+        time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
     ) -> None:
         """以 4D `HOLMES_TAF_LAYOUT` 初始化只读 HDF5 特征数据集。
 
@@ -452,9 +442,8 @@ class HolmesTAFDataset(FeatureDataset):
             root_path (str | os.PathLike[str]): 包含 `TRAIN.h5`/`VALID.h5`/`TEST.h5` 的目录路径。
             flag (str): 数据划分标识（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`），默认 `'TRAIN'`。
             max_samples (int | float | None): 可选只读样本截断上限。
-            time_percent (float | None): 同 `FeatureDataset`。
+            time_selection (TimeSelection): 同 `FeatureDataset`。
             time_index_dir (str | os.PathLike[str] | None): 同 `FeatureDataset`。
-            random_time_prefix (bool): 同 `FeatureDataset`。
 
         返回：
             None
@@ -464,7 +453,6 @@ class HolmesTAFDataset(FeatureDataset):
             flag=flag,
             max_samples=max_samples,
             layout=HOLMES_TAF_LAYOUT,
-            time_percent=time_percent,
+            time_selection=time_selection,
             time_index_dir=time_index_dir,
-            random_time_prefix=random_time_prefix,
         )

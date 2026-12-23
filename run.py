@@ -65,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--time_index_dir",
         type=str,
         default=None,
-        help="独立逐包索引目录（含同名 .h5 划分）；未指定时读取特征缓存内嵌的逐包信息",
+        help="独立逐包索引目录（含同名 .h5 划分）；数据文件自带逐包信息时忽略",
     )
 
     parser.add_argument(

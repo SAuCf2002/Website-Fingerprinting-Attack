@@ -20,6 +20,7 @@ from data_provider.dataset import (
     HolmesTAFDataset,
     normalize_split_flag,
 )
+from data_provider.time_prefix import FULL_LENGTH, TimeSelection
 
 
 class FeatureDatasetProtocol(Protocol):
@@ -36,9 +37,8 @@ class FeatureDatasetProtocol(Protocol):
         flag: str = "TRAIN",
         max_samples: int | float | None = None,
         *,
-        time_percent: float | None = None,
-        time_index_dir: str | os.PathLike[str] | None = None,
-        random_time_prefix: bool = False,
+        time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
     ) -> None: ...
 
     @property
@@ -124,10 +124,10 @@ class FeatureDataBundle:
         include_train: bool,
         shuffle_val: bool = False,
         val_max_samples: int | float | None = None,
-        test_time_percent: float | None = None,
-        time_index_dir: str | os.PathLike[str] | None = None,
-        train_time_prefix: bool = False,
-        prewarm_cache: bool = False,
+        train_time_selection: TimeSelection,
+        test_time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
+        prewarm_cache: bool,
     ) -> None:
         """初始化只读数据划分并聚合显式 `DatasetMetadata`。
 
@@ -140,11 +140,10 @@ class FeatureDataBundle:
             include_train (bool): 是否打开训练与验证划分；False 表示纯评估模式。
             shuffle_val (bool): 验证集是否打乱样本，默认 False。
             val_max_samples (int | float | None): 仅作用于验证集的可选只读样本数上限。
-            test_time_percent (float | None): 仅作用于测试集的时间百分比截断（ADR-0005）；
-                `None` 或 100 表示全长。TRAIN 与 VALID 不受影响。
+            train_time_selection (TimeSelection): 仅作用于训练批次的时间前缀（ADR-0005）；VALID
+                与评估准备用的 TRAIN 始终全长。纯评估模式不使用。
+            test_time_selection (TimeSelection): 仅作用于测试集的时间前缀。
             time_index_dir (str | os.PathLike[str] | None): 独立逐包索引目录；`None` 表示内嵌。
-            train_time_prefix (bool): 仅作用于训练批次的随机时间前缀（ADR-0005）；VALID、TEST 与
-                评估准备用的 TRAIN 不受影响。
             prewarm_cache (bool): 打开划分后是否顺序只读通读本次用到的文件以预热页缓存。
 
         返回：
@@ -163,7 +162,8 @@ class FeatureDataBundle:
         self._batch_size = batch_size
         self._num_workers = num_workers
         self._pin_memory = pin_memory
-        self._train_time_prefix = train_time_prefix
+        self._train_time_selection = train_time_selection
+        self._time_index_dir = time_index_dir
 
         self._train_dataset: FeatureDatasetProtocol | None = None
         self._train_loader: DataLoader | None = None
@@ -180,21 +180,20 @@ class FeatureDataBundle:
                     "TRAIN",
                     shuffle=True,
                     drop_last=True,
-                    random_time_prefix=train_time_prefix,
-                    time_index_dir=time_index_dir,
+                    time_selection=train_time_selection,
                 )
                 self._val_dataset, self._val_loader = self._open_split(
                     "VALID",
                     shuffle=shuffle_val,
                     drop_last=False,
+                    time_selection=FULL_LENGTH,
                     max_samples=val_max_samples,
                 )
             self._test_dataset, self._test_loader = self._open_split(
                 "TEST",
                 shuffle=False,
                 drop_last=False,
-                time_percent=test_time_percent,
-                time_index_dir=time_index_dir,
+                time_selection=test_time_selection,
             )
             if prewarm_cache:
                 opened = (self._train_dataset, self._val_dataset, self._test_dataset)
@@ -216,10 +215,8 @@ class FeatureDataBundle:
         *,
         shuffle: bool,
         drop_last: bool,
+        time_selection: TimeSelection,
         max_samples: int | float | None = None,
-        time_percent: float | None = None,
-        time_index_dir: str | os.PathLike[str] | None = None,
-        random_time_prefix: bool = False,
     ) -> tuple[FeatureDatasetProtocol, DataLoader]:
         """按显式策略打开单个只读划分并构造对应 PyTorch DataLoader。
 
@@ -230,10 +227,8 @@ class FeatureDataBundle:
             flag (str): 数据划分名称（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`）。
             shuffle (bool): 是否打乱样本顺序。
             drop_last (bool): 是否丢弃最后一个不足 `batch_size` 的尾批。
+            time_selection (TimeSelection): 本划分的时间前缀选取方式。
             max_samples (int | float | None): 可选只读样本数上限。
-            time_percent (float | None): 可选时间百分比截断。
-            time_index_dir (str | os.PathLike[str] | None): 可选独立逐包索引目录。
-            random_time_prefix (bool): 是否每次读取随机抽取时间百分比。
 
         返回：
             tuple[FeatureDatasetProtocol, DataLoader]: `(dataset, dataloader)` 二元组。
@@ -243,9 +238,8 @@ class FeatureDataBundle:
             root_path=self._root_path,
             flag=normalized_flag,
             max_samples=max_samples,
-            time_percent=time_percent,
-            time_index_dir=time_index_dir,
-            random_time_prefix=random_time_prefix,
+            time_selection=time_selection,
+            time_index_dir=self._time_index_dir,
         )
         loader = self._build_loader(dataset, shuffle=shuffle, drop_last=drop_last)
         return dataset, loader
@@ -306,11 +300,12 @@ class FeatureDataBundle:
         """
         if self._eval_train_loader is None:
             # 训练用 TRAIN 会随机截断时，评估准备须另开一个全长读取的只读实例
-            if self._train_dataset is None or self._train_time_prefix:
+            if self._train_dataset is None or self._train_time_selection.truncates:
                 self._eval_train_dataset, self._eval_train_loader = self._open_split(
                     "TRAIN",
                     shuffle=False,
                     drop_last=False,
+                    time_selection=FULL_LENGTH,
                 )
             else:
                 # 训练模式复用已打开的只读 TRAIN 数据集，但独立构造不打乱、不丢尾批的评估 loader

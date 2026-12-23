@@ -1,23 +1,35 @@
 """读取时按时间百分比截断（Exact Raw-Time Prefix Protocol）契约测试。
 
-合成 ATOM18 缓存中的期望值全部按协议手工推算，不复用被测实现的计算方式。
+合成 ATOM18 数据集中的期望值全部按协议手工推算，不复用被测实现的计算方式。
 """
 from __future__ import annotations
 
 import json
 import pickle
 from pathlib import Path
+from types import ModuleType
 
 import h5py
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from conftest import write_atom18_split
+from conftest import (
+    create_synthetic_dataset,
+    write_atom18_split,
+    write_h5_split,
+)
 
 import engine.config as engine_config
 import run
-from data_provider import FeatureDataBundle, FeatureDataset
+from data_provider import (
+    FULL_LENGTH,
+    RANDOM_PREFIX,
+    FeatureDataBundle,
+    FeatureDataset,
+    TimeSelection,
+)
+from run_configs import countmamba, countmambacnn
 from util.paths import resolve_project_paths
 from util.runtime import set_seed
 
@@ -43,15 +55,15 @@ def _expected_column(counts: dict[int, int]) -> np.ndarray:
 
 
 def test_prefix_rebuilds_boundary_column_from_visible_packets(tmp_path: Path) -> None:
-    """边界列只由截止时间内的包重算，更早的列沿用缓存，更晚的列清零。"""
+    """边界列只由截止时间内的包重算，更早的列沿用存储值，更晚的列清零。"""
     write_atom18_split(tmp_path / "TEST.h5", [TRACE])
 
-    with FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50.5) as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50.5), time_index_dir=None) as dataset:
         feature, _, mask = dataset[0]
-    cached, _, _ = _read_full(tmp_path)
+    stored, _, _ = _read_full(tmp_path)
 
     x = feature.numpy()
-    np.testing.assert_array_equal(x[:2], cached[:2])
+    np.testing.assert_array_equal(x[:2], stored[:2])
     np.testing.assert_array_equal(x[2], _expected_column(BOUNDARY_COUNTS))
     assert not x[3:].any()
     assert int(mask.sum()) == 3 and mask[:3].all()
@@ -62,7 +74,7 @@ def test_prefix_output_does_not_depend_on_future_packets(tmp_path: Path) -> None
     other_future = [*TRACE[:4], (10.0515, 1400.0), (10.055, 50.0), (10.101, 900.0)]
     write_atom18_split(tmp_path / "TEST.h5", [TRACE, other_future], fills=[0.5, 0.5])
 
-    with FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50.5) as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50.5), time_index_dir=None) as dataset:
         first, second = dataset[0], dataset[1]
 
     np.testing.assert_array_equal(first[0].numpy(), second[0].numpy())
@@ -73,27 +85,27 @@ def test_cutoff_is_inclusive_and_relative_to_the_trace_duration(tmp_path: Path) 
     """百分比相对首末包时长计算，时间戳恰好等于截止时间的包可见。"""
     write_atom18_split(tmp_path / "TEST.h5", [[(1.0, 100.0), (1.25, 100.0), (1.5, 100.0)]])
 
-    with FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50) as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=None) as dataset:
         _, _, mask = dataset[0]
 
     # 1.25s 相对首包 0.25s，落在第 12 列
     assert int(mask.sum()) == 13
 
 
-def test_cutoff_beyond_capacity_keeps_the_cached_matrix(tmp_path: Path) -> None:
-    """截止时间超出 ATOM18 容量（8192 列）时，缓存内的全部列本就可见。"""
+def test_cutoff_beyond_capacity_keeps_the_stored_matrix(tmp_path: Path) -> None:
+    """截止时间超出 ATOM18 容量（8192 列）时，存储的全部列本就可见。"""
     write_atom18_split(tmp_path / "TEST.h5", [[(0.0, 100.0), (100.0, 100.0), (200.0, 100.0), (400.0, 100.0)]])
 
-    with FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50) as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=None) as dataset:
         feature, _, mask = dataset[0]
-    cached, _, _ = _read_full(tmp_path)
+    stored, _, _ = _read_full(tmp_path)
 
-    np.testing.assert_array_equal(feature.numpy(), cached)
+    np.testing.assert_array_equal(feature.numpy(), stored)
     assert int(mask.sum()) == 5001
 
 
 def _read_full(root: Path, index: int = 0):
-    """直接读取缓存中的完整样本。"""
+    """直接读取文件中的完整样本。"""
     with h5py.File(root / "TEST.h5", "r") as handle:
         return handle["X"][index], int(handle["y"][index]), int(handle["last_indexs"][index])
 
@@ -108,11 +120,11 @@ def test_separate_time_index_matches_embedded_layout(tmp_path: Path) -> None:
     )
 
     with (
-        FeatureDataset(root_path=tmp_path / "embedded", flag="TEST", time_percent=50.5) as embedded,
+        FeatureDataset(root_path=tmp_path / "embedded", flag="TEST", time_selection=TimeSelection(50.5), time_index_dir=None) as embedded,
         FeatureDataset(
             root_path=tmp_path / "plain",
             flag="TEST",
-            time_percent=50.5,
+            time_selection=TimeSelection(50.5),
             time_index_dir=tmp_path / "index",
         ) as separate,
     ):
@@ -121,20 +133,17 @@ def test_separate_time_index_matches_embedded_layout(tmp_path: Path) -> None:
             np.testing.assert_array_equal(separate[i][2].numpy(), embedded[i][2].numpy())
 
 
-@pytest.mark.parametrize("time_percent", [None, 100])
-def test_full_length_uses_the_cache_and_needs_no_packet_information(
-    tmp_path: Path, time_percent: float | None
-) -> None:
-    """p=100 直接使用缓存特征，没有逐包信息也能读取。"""
+def test_full_length_reads_stored_features_without_packet_information(tmp_path: Path) -> None:
+    """p=100 直接使用存储的特征，没有逐包信息也能读取。"""
     write_atom18_split(
         tmp_path / "TEST.h5", [TRACE], time_index_path=tmp_path / "index" / "TEST.h5"
     )
 
-    with FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=time_percent) as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(100), time_index_dir=None) as dataset:
         feature, _, mask = dataset[0]
-    cached, _, _ = _read_full(tmp_path)
+    stored, _, _ = _read_full(tmp_path)
 
-    np.testing.assert_array_equal(feature.numpy(), cached)
+    np.testing.assert_array_equal(feature.numpy(), stored)
     assert int(mask.sum()) == 6
 
 
@@ -145,22 +154,53 @@ def test_truncation_without_packet_information_is_rejected(tmp_path: Path) -> No
     )
 
     with pytest.raises(ValueError, match="per-packet"):
-        FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50)
+        FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=None)
+
+
+def test_embedded_packet_information_wins_over_a_time_index_dir(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """整套启动时统一传入的索引目录不影响自带逐包信息的数据集，只打印忽略提示。"""
+    write_atom18_split(tmp_path / "TEST.h5", [TRACE])
+
+    with FeatureDataset(
+        root_path=tmp_path,
+        flag="TEST",
+        time_selection=TimeSelection(50.5),
+        time_index_dir=tmp_path / "index",
+    ) as dataset:
+        _, _, mask = dataset[0]
+        assert dataset.source_files == (tmp_path / "TEST.h5",)
+
+    assert int(mask.sum()) == 3
+    assert "ignoring --time_index_dir" in capsys.readouterr().out
+
+
+def test_dataset_without_packet_information_is_told_what_is_needed(tmp_path: Path) -> None:
+    """非 ATOM18 的旧版数据集缺少逐包信息时，报错同时给出两种表示各自需要的内容。"""
+    write_h5_split(tmp_path / "TEST.h5", np.ones((2, 5000, 1)), np.array([0, 1]), np.array([9, 9]))
+
+    with pytest.raises(ValueError, match="(?s)per-packet.*`events`.*`records`"):
+        FeatureDataset(
+            root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=None
+        )
 
 
 def test_missing_time_index_file_is_reported(tmp_path: Path) -> None:
-    """指定的索引目录缺少对应划分文件时报错。"""
-    write_atom18_split(tmp_path / "TEST.h5", [TRACE])
+    """特征文件不内嵌逐包信息、索引目录又缺少对应划分文件时报错。"""
+    write_atom18_split(
+        tmp_path / "TEST.h5", [TRACE], time_index_path=tmp_path / "elsewhere" / "TEST.h5"
+    )
 
     with pytest.raises(FileNotFoundError, match="index"):
         FeatureDataset(
-            root_path=tmp_path, flag="TEST", time_percent=50, time_index_dir=tmp_path / "index"
+            root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=tmp_path / "index"
         )
 
 
 @pytest.mark.parametrize("field", ["y", "last_indexs", "source_trace_id"])
 def test_time_index_from_another_split_is_rejected(tmp_path: Path, field: str) -> None:
-    """独立索引与特征缓存逐行不对应时报错。"""
+    """独立索引与 Model Feature Dataset 逐行不对应时报错。"""
     index_path = tmp_path / "index" / "TEST.h5"
     write_atom18_split(tmp_path / "TEST.h5", [TRACE, TRACE], time_index_path=index_path)
     with h5py.File(index_path, "a") as handle:
@@ -168,7 +208,7 @@ def test_time_index_from_another_split_is_rejected(tmp_path: Path, field: str) -
 
     with pytest.raises(ValueError, match=field):
         FeatureDataset(
-            root_path=tmp_path, flag="TEST", time_percent=50, time_index_dir=index_path.parent
+            root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=index_path.parent
         )
 
 
@@ -185,16 +225,14 @@ def test_truncation_rejects_unknown_representation_or_protocol(
         handle.attrs[target] = "something-else"
 
     with pytest.raises(ValueError, match=attribute):
-        FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=50)
+        FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50), time_index_dir=None)
 
 
 @pytest.mark.parametrize("time_percent", [0, -1, 100.5, float("nan")])
-def test_time_percent_outside_range_is_rejected(tmp_path: Path, time_percent: float) -> None:
+def test_time_percent_outside_range_is_rejected(time_percent: float) -> None:
     """百分比必须落在 (0, 100]。"""
-    write_atom18_split(tmp_path / "TEST.h5", [TRACE])
-
     with pytest.raises(ValueError, match="time_percent"):
-        FeatureDataset(root_path=tmp_path, flag="TEST", time_percent=time_percent)
+        TimeSelection(time_percent)
 
 
 def test_truncated_reading_is_picklable_and_never_writes(tmp_path: Path) -> None:
@@ -205,7 +243,7 @@ def test_truncated_reading_is_picklable_and_never_writes(tmp_path: Path) -> None
     snapshot = _file_stats(tmp_path)
 
     with FeatureDataset(
-        root_path=tmp_path, flag="TEST", time_percent=50.5, time_index_dir=tmp_path / "index"
+        root_path=tmp_path, flag="TEST", time_selection=TimeSelection(50.5), time_index_dir=tmp_path / "index"
     ) as dataset:
         first = dataset[0]
         restored = pickle.loads(pickle.dumps(dataset))
@@ -238,7 +276,10 @@ def test_only_the_test_split_is_truncated(tmp_path: Path) -> None:
         num_workers=0,
         pin_memory=False,
         include_train=True,
-        test_time_percent=50.5,
+        train_time_selection=FULL_LENGTH,
+        test_time_selection=TimeSelection(50.5),
+        time_index_dir=None,
+        prewarm_cache=False,
     ) as bundle:
         loaders = (bundle.train_loader, bundle.val_loader, bundle.get_eval_train_loader())
         for loader in loaders:
@@ -338,7 +379,7 @@ def test_random_prefix_draws_a_fresh_percentage_on_every_read(tmp_path: Path) ->
     write_atom18_split(tmp_path / "TRAIN.h5", [LINEAR_TRACE])
     set_seed(3)
 
-    with FeatureDataset(root_path=tmp_path, flag="TRAIN", random_time_prefix=True) as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TRAIN", time_selection=RANDOM_PREFIX, time_index_dir=None) as dataset:
         reads = [dataset[0] for _ in range(200)]
 
     extents = [int(mask.sum()) - 1 for _, _, mask in reads]
@@ -350,14 +391,6 @@ def test_random_prefix_draws_a_fresh_percentage_on_every_read(tmp_path: Path) ->
         assert not feature[extent + 1 :].any()
 
 
-def test_random_prefix_excludes_a_fixed_percentage(tmp_path: Path) -> None:
-    """随机百分比与固定百分比不能同时指定。"""
-    write_atom18_split(tmp_path / "TRAIN.h5", [TRACE])
-
-    with pytest.raises(ValueError, match="random_time_prefix"):
-        FeatureDataset(root_path=tmp_path, flag="TRAIN", time_percent=50, random_time_prefix=True)
-
-
 def _train_bundle(root: Path, **overrides) -> FeatureDataBundle:
     """打开开启训练期随机时间前缀的数据束。"""
     params = dict(
@@ -367,7 +400,10 @@ def _train_bundle(root: Path, **overrides) -> FeatureDataBundle:
         num_workers=0,
         pin_memory=False,
         include_train=True,
-        train_time_prefix=True,
+        train_time_selection=RANDOM_PREFIX,
+        test_time_selection=FULL_LENGTH,
+        time_index_dir=None,
+        prewarm_cache=False,
     )
     return FeatureDataBundle(**{**params, **overrides})
 
@@ -411,7 +447,7 @@ def test_random_prefix_only_affects_training_batches(tmp_path: Path) -> None:
 
 
 def test_random_prefix_without_packet_information_is_rejected(tmp_path: Path) -> None:
-    """旧版缓存没有逐包信息时，训练直接报错。"""
+    """旧版数据集没有逐包信息时，训练直接报错。"""
     for split in ("TRAIN", "VALID", "TEST"):
         write_atom18_split(
             tmp_path / f"{split}.h5", [TRACE] * 4, time_index_path=tmp_path / "index" / f"{split}.h5"
@@ -426,7 +462,7 @@ def test_random_prefix_without_packet_information_is_rejected(tmp_path: Path) ->
 def test_prewarm_reads_every_opened_file_without_writing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """可选预热顺序读完本次用到的特征缓存与逐包索引，且不改动任何文件。"""
+    """可选预热顺序读完本次用到的数据文件与逐包索引，且不改动任何文件。"""
     for split in ("TRAIN", "VALID", "TEST"):
         write_atom18_split(
             tmp_path / f"{split}.h5", [TRACE] * 4, time_index_path=tmp_path / "index" / f"{split}.h5"
@@ -443,8 +479,8 @@ def test_prewarm_reads_every_opened_file_without_writing(
     with _train_bundle(
         tmp_path,
         include_train=False,
-        train_time_prefix=False,
-        test_time_percent=50,
+        train_time_selection=FULL_LENGTH,
+        test_time_selection=TimeSelection(50),
         time_index_dir=tmp_path / "index",
         prewarm_cache=True,
     ):
@@ -497,3 +533,37 @@ def test_column_and_time_prefix_sampling_are_mutually_exclusive(tmp_path: Path) 
                 "--prefix_sampling", "True",
             )
         )
+
+
+class _CountPreLnProbe(_MaskProbe):
+    """接受 CountMambaCNN 启动器固定传入的 `count_pre_ln` 开关的探针模型。"""
+
+    def __init__(self, num_class: int, count_pre_ln: bool = False) -> None:
+        """忽略开关，只记录掩码长度。"""
+        super().__init__(num_class)
+
+
+@pytest.mark.parametrize("launcher", [countmamba, countmambacnn], ids=["CountMamba", "CountMambaCNN"])
+def test_launcher_trains_datasets_without_packet_information_via_column_sampling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launcher: ModuleType
+) -> None:
+    """没有逐包信息的旧数据集：启动器透传改用按列数采样即可训练。"""
+    monkeypatch.setattr(engine_config, "get_model_class", lambda _name: _CountPreLnProbe)
+    create_synthetic_dataset(tmp_path / "data" / "legacy", num_channels=18, seq_len=64)
+    base = [
+        "--datasets", "legacy",
+        "--device", "cpu",
+        "--data_root", str(tmp_path / "data"),
+        "--checkpoint_root", str(tmp_path / "checkpoints"),
+        "--output_root", str(tmp_path / "results"),
+    ]
+    small = ["--", "--train_epochs", "1", "--warmup_epoch", "0", "--batch_size", "2", "--num_workers", "0"]
+    fallback = ["--train_time_prefix", "False", "--prefix_sampling", "True"]
+
+    def in_process(cmd: list[str], _cwd: Path) -> None:
+        """在当前进程执行启动器拼出的 `run.py` 参数。"""
+        run.main(cmd[2:])
+
+    with pytest.raises(ValueError, match="per-packet"):
+        launcher.main([*base, *small], runner=in_process)
+    assert launcher.main([*base, *small, *fallback], runner=in_process) == 0
