@@ -192,6 +192,57 @@ def write_atom18_split(
             handle.create_dataset("source_trace_id", data=ids)
 
 
+# 原生特征缓存逐包 `events` 的字段布局（与原版缓存一致）
+DIRECTION_EVENTS = np.dtype([("raw_time", "<f8"), ("direction", "i1")])
+COUNT_MATRIX_EVENTS = np.dtype(
+    [("raw_time", "<f8"), ("native_bin", "<u2"), ("code", "u1"), ("cluster_count", "<u2"), ("length", "<f4")]
+)
+
+
+def write_native_split(
+    path: Path,
+    traces: list[list[tuple[float, float]]],
+    *,
+    events_dtype: np.dtype,
+    sample_shape: tuple[int, int],
+) -> None:
+    """写入单个合成原生特征缓存划分文件（逐包 `events` 内嵌）。
+
+    缓存矩阵统一填充哨兵值 7（不是真实特征），便于区分"沿用缓存"与"按可见包重建"。
+
+    参数：
+        path (Path): 目标 `.h5` 文件路径。
+        traces (list[list[tuple[float, float]]]): 每条 trace 按原始文件顺序的 `(时间戳秒, 带符号长度)`；
+            时间戳允许乱序。
+        events_dtype (np.dtype): `events` 的字段布局；`direction`/`length` 字段由带符号长度填写。
+        sample_shape (tuple[int, int]): 单条缓存矩阵形状。
+
+    返回：
+        None
+    """
+    n, limit = len(traces), 5000
+    events = np.zeros((n, limit), dtype=events_dtype)
+    counts = np.array([len(trace) for trace in traces], dtype=np.int32)
+    for i, trace in enumerate(traces):
+        times, lengths = np.array(trace).T
+        events["raw_time"][i, : len(trace)] = times
+        if "direction" in (events_dtype.names or ()):
+            events["direction"][i, : len(trace)] = np.sign(lengths)
+        if "length" in (events_dtype.names or ()):
+            events["length"][i, : len(trace)] = lengths
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as handle:
+        handle.attrs["prefix_protocol"] = "defended-first5000-native-exact-time-v1"
+        handle.create_dataset("X", data=np.full((n, *sample_shape), 7.0, dtype=np.float32), compression="gzip")
+        handle.create_dataset("y", data=np.arange(n, dtype=np.int64) % 2)
+        handle.create_dataset("events", data=events, chunks=(1, limit), compression="gzip")
+        handle.create_dataset("record_counts", data=counts)
+        handle.create_dataset("min_times", data=np.array([min(t for t, _ in trace) for trace in traces]))
+        handle.create_dataset("last_indexs", data=np.array([max(t for t, _ in trace) for trace in traces]))
+        handle.create_dataset("native_last_indexs", data=counts - 1)
+
+
 def create_synthetic_dataset(
     dataset_dir: Path,
     *,

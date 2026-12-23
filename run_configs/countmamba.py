@@ -22,7 +22,7 @@ COUNTMAMBA_BASE_ARGS: dict[str, ParamValue] = {
     "weight_decay": "0.01",
     "label_smoothing": "0.1",
     "num_workers": "4",
-    "prefix_sampling": "True",
+    "train_time_prefix": "True",
     "redirect_output_to_checkpoint": "True",
 }
 

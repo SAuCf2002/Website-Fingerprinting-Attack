@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from data_provider.time_prefix import Atom18TimePrefix, draw_train_time_percent
+from data_provider.time_prefix import TimePrefix, draw_train_time_percent, open_time_prefix
 
 # 支持的划分名规范化映射（外部可传 VAL/VALID/TRAIN/TEST 等大小写形式）
 _SPLIT_ALIASES: dict[str, str] = {
@@ -209,7 +209,7 @@ class FeatureDataset(Dataset):
         self._valid_extents: np.ndarray
         self._time_percent = time_percent
         self._random_time_prefix = random_time_prefix
-        self._time_prefix: Atom18TimePrefix | None = None
+        self._time_prefix: TimePrefix | None = None
 
         if time_percent is not None and not 0 < time_percent <= 100:
             raise ValueError(f"time_percent must lie in (0, 100], got {time_percent}.")
@@ -279,7 +279,7 @@ class FeatureDataset(Dataset):
         if random_time_prefix or (time_percent is not None and time_percent < 100):
             index_dir = None if time_index_dir is None else Path(time_index_dir)
             try:
-                self._time_prefix = Atom18TimePrefix(self._h5_path, index_dir)
+                self._time_prefix = open_time_prefix(self._h5_path, index_dir)
             except Exception:
                 self.close()
                 raise
