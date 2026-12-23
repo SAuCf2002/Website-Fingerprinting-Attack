@@ -1,13 +1,19 @@
 """AWF (Automated Website Fingerprinting) 扁平批量启动脚本。
 
-遵循 ADR-0002：仅声明 AWF 专属基础参数与预设数据集套件，并委托 `run_configs.launcher`
+遵循 ADR-0002：仅声明 AWF 专属基础参数与预设数据集套件，并由 `run_configs.launcher`
 顺序调用根目录统一入口 `run.py`。
+
+在仓库根目录运行 `python -m run_configs.awf --suite standard [--dry-run] [-- --seed 42]`。
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
-
-from run_configs.launcher import CommandRunner, ModelLaunchSpec, ParamValue, run_model_launcher
+from run_configs.launcher import (
+    MULTITAB_SCENARIOS,
+    SEQUENCE_DEFENSES,
+    ModelLaunchSpec,
+    ParamValue,
+    dataset_ids,
+)
 
 # AWF 论文完整训练超参配置（显式固化以便实验复现与手动扫参）
 AWF_BASE_ARGS: dict[str, ParamValue] = {
@@ -22,28 +28,8 @@ AWF_BASE_ARGS: dict[str, ParamValue] = {
     "redirect_output_to_checkpoint": "True",
 }
 
-STANDARD_DATASETS: tuple[str, ...] = (
-    "AWF_DF_Undefended_Direction3000",
-    "AWF_DF_Undefended_Open_Direction3000",
-    "AWF_DF_RB_Direction3000",
-    "AWF_DF_BD_Direction3000",
-    "AWF_DF_BWR_Direction3000",
-    "AWF_DF_FRONT_Direction3000",
-    "AWF_DF_WTFPAD_Direction3000",
-    "AWF_DF_RegulaTor_Direction3000",
-    "AWF_DF_Tamaraw_Direction3000",
-)
-
-MULTITAB_DATASETS: tuple[str, ...] = (
-    "AWF_ARES_closed_2tab_Direction3000",
-    "AWF_ARES_closed_3tab_Direction3000",
-    "AWF_ARES_closed_4tab_Direction3000",
-    "AWF_ARES_closed_5tab_Direction3000",
-    "AWF_ARES_open_2tab_Direction3000",
-    "AWF_ARES_open_3tab_Direction3000",
-    "AWF_ARES_open_4tab_Direction3000",
-    "AWF_ARES_open_5tab_Direction3000",
-)
+STANDARD_DATASETS = dataset_ids("AWF_DF", SEQUENCE_DEFENSES, "Direction3000")
+MULTITAB_DATASETS = dataset_ids("AWF_ARES", MULTITAB_SCENARIOS, "Direction3000")
 
 AWF_LAUNCH_SPEC = ModelLaunchSpec(
     name="AWF",
@@ -56,25 +42,7 @@ AWF_LAUNCH_SPEC = ModelLaunchSpec(
     default_description="awf",
 )
 
-
-def main(
-    argv: Sequence[str] | None = None,
-    *,
-    runner: CommandRunner | None = None,
-) -> int:
-    """顺序执行或演练（`--dry-run`）AWF 批量训练/评估任务。
-
-    使用时机：
-        在仓库根目录运行 `python -m run_configs.awf --suite standard [--dry-run] [-- --seed 42]`。
-
-    参数：
-        argv (Sequence[str] | None): 可选命令行参数列表；为 None 时从 `sys.argv[1:]` 读取。
-        runner (CommandRunner | None): 可选命令执行器适配器（供测试注入）；默认使用子进程调用。
-
-    返回：
-        int: 进程退出码，`0` 表示全部任务成功完成。
-    """
-    return run_model_launcher(AWF_LAUNCH_SPEC, argv, runner=runner)
+main = AWF_LAUNCH_SPEC.main
 
 
 if __name__ == "__main__":
