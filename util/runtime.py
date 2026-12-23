@@ -32,7 +32,7 @@ def resolve_device(device_spec: str, *, configure_cuda: bool = False) -> torch.d
     """解析目标运行设备；请求 CUDA 且无可用 GPU 时立即报错，并可按需启用 CUDA 加速选项。
 
     使用时机：
-        由 `run.py`（传入 `configure_cuda=True`）、`Engine` 及下游推理脚本统一调用，
+        由 `run.py`（仅校验设备）、`Engine`（传入 `configure_cuda=True`）及下游推理脚本统一调用，
         保证 GPU 优先策略与失败语义单一一致，不做静默 CPU 降级。
 
     参数：

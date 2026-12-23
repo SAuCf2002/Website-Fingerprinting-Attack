@@ -303,7 +303,9 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
 
         workspace = build_workspace(args, paths, itr_idx=itr_idx, extra_tags=extra_tags)
 
-        with workspace.capture_logs(enabled=args.redirect_output_to_checkpoint):
+        # 只有全新训练覆盖旧日志；纯评估与续训追加写，保住此前的训练日志
+        log_mode = "w" if args.is_training and not args.use_pretrained else "a"
+        with workspace.capture_logs(enabled=args.redirect_output_to_checkpoint, mode=log_mode):
             # 按 #10 架构清理约定：在日志重定向后内联打印排序后的参数键值对用于运行留痕
             print(f"[Config] Experiment setting={workspace.setting}, seed={itr_seed}")
             for key, value in sorted(vars(args).items()):

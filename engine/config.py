@@ -44,6 +44,8 @@ class TrainConfig:
     train_time_prefix: bool
 
     def __post_init__(self) -> None:
+        if self.early_stop_mode not in ("strict", "loose"):
+            raise ValueError(f"early_stop_mode must be 'strict' or 'loose', got {self.early_stop_mode!r}.")
         if self.gradient_accumulation_steps < 1:
             raise ValueError(
                 f"gradient_accumulation_steps must be >= 1, got {self.gradient_accumulation_steps}."
