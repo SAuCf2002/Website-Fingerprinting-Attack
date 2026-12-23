@@ -14,6 +14,9 @@ from data_provider import DatasetMetadata
 from model import get_model_class
 from util.cli import str2bool
 
+# 早停模式 -> 最小提升阈值（CLI `--early_stop_mode` 的可选值来源）
+EARLY_STOP_DELTAS: Mapping[str, float] = MappingProxyType({"strict": 1e-5, "loose": 1e-2})
+
 
 @dataclass(frozen=True)
 class TrainConfig:
@@ -44,7 +47,7 @@ class TrainConfig:
     train_time_prefix: bool
 
     def __post_init__(self) -> None:
-        if self.early_stop_mode not in ("strict", "loose"):
+        if self.early_stop_mode not in EARLY_STOP_DELTAS:
             raise ValueError(f"early_stop_mode must be 'strict' or 'loose', got {self.early_stop_mode!r}.")
         if self.gradient_accumulation_steps < 1:
             raise ValueError(

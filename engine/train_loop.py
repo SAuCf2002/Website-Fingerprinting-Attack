@@ -7,12 +7,13 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 
+import torch
 import torch.nn as nn
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader
 
 from data_provider import prepare_batch
-from engine.config import EngineConfig
+from engine.config import EARLY_STOP_DELTAS, EngineConfig, TrainConfig
 from engine.eval_loop import EvalResult, LoopContext
 from engine.optimizer import get_optimizer
 from engine.prefix_supervision import sample_batch_prefixes
@@ -36,6 +37,88 @@ class TrainStats:
     completed_epochs: int
     best_val_score: float | None
     abort_reason: str | None
+
+
+def _train_one_epoch(
+    ctx: LoopContext,
+    *,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    scaler: GradScaler | None,
+    config: TrainConfig,
+    epoch: int,
+) -> float:
+    """训练一个 epoch（在线前缀采样、AMP、梯度累积/裁剪），返回有限批损失的均值（全部非有限时为 nan）。"""
+    model = ctx.model
+    # scaler 非空即启用 AMP
+    amp_context = autocast("cuda") if scaler is not None else nullcontext()
+    train_steps = len(loader)
+    accum_steps = config.gradient_accumulation_steps
+    batch_losses: list[float] = []
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+
+    for step_idx, batch_data in enumerate(loader):
+        batch_x, labels, padding_mask = prepare_batch(ctx.device, batch_data)
+        if config.prefix_sampling:
+            # 仅在训练期显式启用在线前缀采样；验证/测试与默认单位置模型不受影响
+            batch_x, padding_mask = sample_batch_prefixes(
+                batch_x,
+                padding_mask,
+                min_prefix_len=config.min_prefix_len,
+            )
+        with amp_context:
+            outputs = model(batch_x, padding_mask)
+            loss = ctx.hooks.compute_train_loss(outputs, labels, padding_mask)
+
+        loss_value = float(loss.detach().item())
+        if not math.isfinite(loss_value):
+            print(
+                f"[Warning] Epoch {epoch} step {step_idx + 1}: "
+                f"non-finite loss ({loss_value}), skipping."
+            )
+            optimizer.zero_grad(set_to_none=True)
+            continue
+
+        batch_losses.append(loss_value)
+        scaled_loss = loss / accum_steps
+        if scaler is not None:
+            scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
+
+        is_step_boundary = ((step_idx + 1) % accum_steps == 0) or ((step_idx + 1) == train_steps)
+        if not is_step_boundary:
+            continue
+
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+        try:
+            nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_norm=config.grad_clip_norm,
+                error_if_nonfinite=True,
+            )
+        except RuntimeError as exc:
+            if "non-finite" not in str(exc).lower():
+                raise
+            print(
+                f"[Warning] Epoch {epoch} step {step_idx + 1}: "
+                "non-finite gradient, skipping update."
+            )
+            if scaler is not None:
+                scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+            continue
+
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+    return sum(batch_losses) / len(batch_losses) if batch_losses else float("nan")
 
 
 def run_train_loop(
@@ -69,20 +152,15 @@ def run_train_loop(
         raise RuntimeError("run_train_loop() requires EngineConfig.train to be set.")
     model = ctx.model
     device = ctx.device
-    hooks = ctx.hooks
     metadata = ctx.metadata
-    batch_size = config.batch_size
-    use_amp = ctx.use_amp
     setting = workspace.setting
 
-    train_steps = len(train_loader)
-    if train_steps == 0:
+    if len(train_loader) == 0:
         raise RuntimeError(
             f"TRAIN DataLoader produced 0 batches (samples={metadata.num_samples}, "
-            f"batch_size={batch_size}, drop_last=True)."
+            f"batch_size={config.batch_size}, drop_last=True)."
         )
 
-    delta = 1e-2 if train_config.early_stop_mode == "loose" else 1e-5
     metric_name = primary_metric_name(metadata.num_tabs)
     best_checkpoint = workspace.open_best_checkpoint(resumed=resumed)
     baseline: float | None = None
@@ -96,7 +174,7 @@ def run_train_loop(
 
     early_stopping = EarlyStopping(
         patience=train_config.patience,
-        delta=delta,
+        delta=EARLY_STOP_DELTAS[train_config.early_stop_mode],
         metric_name=metric_name,
         best_score=baseline,
         verbose=True,
@@ -115,10 +193,7 @@ def run_train_loop(
         weight_decay=train_config.weight_decay,
     )
 
-    amp_enabled = use_amp and device.type == "cuda"
-    scaler = GradScaler("cuda") if amp_enabled else None
-    amp_context = autocast("cuda") if amp_enabled else nullcontext()
-    accum_steps = train_config.gradient_accumulation_steps
+    scaler = GradScaler("cuda") if ctx.use_amp and device.type == "cuda" else None
 
     train_start = time.time()
     last_train_loss = float("nan")
@@ -129,72 +204,15 @@ def run_train_loop(
     for epoch in range(train_config.train_epochs):
         epochs_run = epoch + 1
         lr_scheduler.step(optimizer, epochs_run)
-        model.train()
         epoch_start = time.time()
-        batch_losses: list[float] = []
-        optimizer.zero_grad(set_to_none=True)
-
-        for step_idx, batch_data in enumerate(train_loader):
-            batch_x, labels, padding_mask = prepare_batch(device, batch_data)
-            if train_config.prefix_sampling:
-                # 仅在训练期显式启用在线前缀采样；验证/测试与默认单位置模型不受影响
-                batch_x, padding_mask = sample_batch_prefixes(
-                    batch_x,
-                    padding_mask,
-                    min_prefix_len=train_config.min_prefix_len,
-                )
-            with amp_context:
-                outputs = model(batch_x, padding_mask)
-                loss = hooks.compute_train_loss(outputs, labels, padding_mask)
-
-            loss_value = float(loss.detach().item())
-            if not math.isfinite(loss_value):
-                print(
-                    f"[Warning] Epoch {epochs_run} step {step_idx + 1}: "
-                    f"non-finite loss ({loss_value}), skipping."
-                )
-                optimizer.zero_grad(set_to_none=True)
-                continue
-
-            batch_losses.append(loss_value)
-            scaled_loss = loss / accum_steps
-            if scaler is not None:
-                scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
-
-            is_step_boundary = ((step_idx + 1) % accum_steps == 0) or ((step_idx + 1) == train_steps)
-            if not is_step_boundary:
-                continue
-
-            if scaler is not None:
-                scaler.unscale_(optimizer)
-            try:
-                nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    max_norm=train_config.grad_clip_norm,
-                    error_if_nonfinite=True,
-                )
-            except RuntimeError as exc:
-                if "non-finite" not in str(exc).lower():
-                    raise
-                print(
-                    f"[Warning] Epoch {epochs_run} step {step_idx + 1}: "
-                    "non-finite gradient, skipping update."
-                )
-                if scaler is not None:
-                    scaler.update()
-                optimizer.zero_grad(set_to_none=True)
-                continue
-
-            if scaler is not None:
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-
-        last_train_loss = sum(batch_losses) / len(batch_losses) if batch_losses else float("nan")
+        last_train_loss = _train_one_epoch(
+            ctx,
+            loader=train_loader,
+            optimizer=optimizer,
+            scaler=scaler,
+            config=train_config,
+            epoch=epochs_run,
+        )
         val_result = validate_fn()
         last_vali_loss = val_result.loss
         elapsed = time.time() - epoch_start
