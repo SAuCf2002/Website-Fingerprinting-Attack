@@ -95,25 +95,22 @@ def test_get_optimizer_weight_decay_exclusions_and_generic_model_support():
         get_optimizer(model, optimizer_name="UnknownOpt", learning_rate=1e-3)
 
 
-def test_early_stopping_tracks_improvement_and_patience(tmp_path):
-    model = nn.Linear(4, 2)
-    ckpt = tmp_path / "checkpoint.pth"
+def test_early_stopping_tracks_improvement_and_patience():
     es = EarlyStopping(patience=2, delta=0.0, metric_name="F1")
 
-    es(0.5, model, str(ckpt))
-    assert ckpt.exists()
+    assert es(0.5)
     assert not es.early_stop
 
-    es(0.5, model, str(ckpt))
+    assert not es(0.5)
     assert es.counter == 1
     assert not es.early_stop
 
-    es(0.6, model, str(ckpt))
+    assert es(0.6)
     assert es.counter == 0
     assert es.best_score == pytest.approx(0.6)
 
-    es(0.55, model, str(ckpt))
-    es(0.55, model, str(ckpt))
+    es(0.55)
+    es(0.55)
     assert es.early_stop
 
 

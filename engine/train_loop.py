@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-import os
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -18,7 +17,6 @@ from engine.eval_loop import EvalResult, LoopContext
 from engine.optimizer import get_optimizer
 from engine.prefix_supervision import sample_batch_prefixes
 from engine.scheduler import EarlyStopping, LearningRateScheduler
-from util.checkpoint import load_checkpoint_state_dict
 from util.metrics import primary_metric_name
 from util.workspace import RunWorkspace
 
@@ -37,6 +35,7 @@ class TrainStats:
     total_train_time: float
     completed_epochs: int
     best_val_score: float | None
+    abort_reason: str | None
 
 
 def run_train_loop(
@@ -46,7 +45,7 @@ def run_train_loop(
     validate_fn: Callable[[], EvalResult],
     config: EngineConfig,
     workspace: RunWorkspace,
-    pretrained_best_score: float | None = None,
+    resumed: bool,
 ) -> TrainStats:
     """执行单循环训练流程并在结束时将验证集最优权重以 `strict=True` 重载回模型。
 
@@ -58,11 +57,12 @@ def run_train_loop(
         train_loader (DataLoader): 训练集数据加载器。
         validate_fn (Callable[[], EvalResult]): 每个 epoch 结束后触发验证评估的回调。
         config (EngineConfig): 包含非空 `train: TrainConfig` 与 `batch_size` 的引擎配置。
-        workspace (RunWorkspace): 本次迭代的隔离产物工作区（提供 `setting` 与 `checkpoint_path`）。
-        pretrained_best_score (float | None): 可选续训历史最佳指标（用于初始化 `EarlyStopping`）。
+        workspace (RunWorkspace): 本次迭代的隔离产物工作区（提供最佳权重归属）。
+        resumed (bool): 模型是否已载入工作区现有权重续训；是则先在验证集评分作为早停基线。
 
     返回：
-        TrainStats: 包含最终训练/验证损失、最佳验证集指标、总耗时与实际完成轮数的不可变快照。
+        TrainStats: 包含最终训练/验证损失、最佳验证集指标、总耗时、实际完成轮数与提前中止原因的不可变快照。
+            续训权重验证结果非有限，或本次没有任何可用权重时抛出 `RuntimeError`。
     """
     train_config = config.train
     if train_config is None:
@@ -74,10 +74,6 @@ def run_train_loop(
     batch_size = config.batch_size
     use_amp = ctx.use_amp
     setting = workspace.setting
-    ckpt_path = os.fspath(workspace.checkpoint_path)
-    parent = os.path.dirname(ckpt_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
 
     train_steps = len(train_loader)
     if train_steps == 0:
@@ -88,11 +84,21 @@ def run_train_loop(
 
     delta = 1e-2 if train_config.early_stop_mode == "loose" else 1e-5
     metric_name = primary_metric_name(metadata.num_tabs)
+    best_checkpoint = workspace.open_best_checkpoint(resumed=resumed)
+    baseline: float | None = None
+    if resumed:
+        # 基线只认当场评出的验证分数，不读任何历史文件，保证它对应这份权重
+        resumed_result = validate_fn()
+        baseline = resumed_result.metrics.primary_score
+        if not (math.isfinite(resumed_result.loss) and math.isfinite(baseline)):
+            raise RuntimeError(f"续训权重在验证集上的损失或分数非有限（{setting}）。")
+        print(f"[EarlyStopping] Resume baseline {metric_name}={baseline:.4f}")
+
     early_stopping = EarlyStopping(
         patience=train_config.patience,
         delta=delta,
         metric_name=metric_name,
-        best_score=pretrained_best_score,
+        best_score=baseline,
         verbose=True,
     )
     lr_scheduler = LearningRateScheduler(
@@ -118,6 +124,7 @@ def run_train_loop(
     last_train_loss = float("nan")
     last_vali_loss = float("nan")
     epochs_run = 0
+    abort_reason: str | None = None
 
     for epoch in range(train_config.train_epochs):
         epochs_run = epoch + 1
@@ -199,20 +206,19 @@ def run_train_loop(
         )
 
         if not math.isfinite(last_vali_loss):
-            print("[EarlyStopping] Non-finite validation loss detected; stopping training.")
+            abort_reason = f"第 {epochs_run} 轮验证损失非有限，提前中止训练"
+            print(f"[EarlyStopping] {abort_reason}。")
             break
 
         # engine.scheduler.EarlyStopping 约定 val_score 越大越优，直接传入正指标值
-        early_stopping(val_score, model, ckpt_path)
+        if early_stopping(val_score):
+            best_checkpoint.save(model)
         if early_stopping.early_stop:
             print(f"[EarlyStopping] No improvement for {train_config.patience} epochs; stopping.")
             break
 
-    if os.path.exists(ckpt_path):
-        best_state = load_checkpoint_state_dict(ckpt_path, map_location=device)
-        model.load_state_dict(best_state, strict=True)
-    else:
-        print(f"[Warning] Best checkpoint not found at {ckpt_path}; keeping final weights.")
+    # 本次没有可用权重时抛错：不测试、不写任何结果
+    model.load_state_dict(best_checkpoint.load_state_dict(device), strict=True)
 
     return TrainStats(
         last_train_loss=last_train_loss,
@@ -220,4 +226,5 @@ def run_train_loop(
         total_train_time=time.time() - train_start,
         completed_epochs=epochs_run,
         best_val_score=early_stopping.best_score,
+        abort_reason=abort_reason,
     )
