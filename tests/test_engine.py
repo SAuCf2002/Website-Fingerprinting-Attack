@@ -76,6 +76,7 @@ def test_eval_only_mode_does_not_require_train_split_or_train_config(tmp_path: P
         batch_size=2,
         num_workers=0,
         use_amp=False,
+        prewarm_cache=False,
     )
     assert not config.is_training
     workspace = RunWorkspace.for_setting(paths, "DF_eval_only")

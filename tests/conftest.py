@@ -59,6 +59,7 @@ def make_train_config(**overrides: Any) -> TrainConfig:
         max_samples=None,
         prefix_sampling=False,
         min_prefix_len=1,
+        train_time_prefix=False,
     )
     return replace(base, **overrides) if overrides else base
 
@@ -90,6 +91,7 @@ def make_engine_config(
         batch_size=2,
         num_workers=0,
         use_amp=False,
+        prewarm_cache=False,
         dump_probs_path=None,
         train=train_cfg,
     )
