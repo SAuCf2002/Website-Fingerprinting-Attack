@@ -14,7 +14,7 @@ Judgement-call standards enforced during implementation and `code-review` (Stand
 ## Runtime & Data Contracts
 
 - **GPU-first execution**: Default to `device="cuda"` and enable CUDA acceleration (`pin_memory`, `non_blocking`, `cudnn.benchmark`, `allow_tf32`, optional AMP). Fail fast with `RuntimeError` when CUDA is requested but unavailable—never silently fall back to CPU. Reserve explicit `device="cpu"` for tiny synthetic unit tests.
-- **Read-only HDF5 (`.h5`) datasets**: `data_provider/` reads chunked `.h5` **Model Feature Datasets** strictly read-only (no `.npz` training datasets, no disk writes, no online augmentation or defense simulation, no hidden mutation of runtime config).
+- **Read-only HDF5 (`.h5`) datasets**: `data_provider/` reads chunked `.h5` **Model Feature Datasets** strictly read-only (no `.npz` training datasets, no disk writes, no online augmentation or defense simulation, no hidden mutation of runtime config). The one exception is read-time prefix truncation under the **Exact Raw-Time Prefix Protocol** (ADR-0005): computed in memory, never written back.
 - **Path injection contract**: Never hardcode host absolute paths; resolve roots via `util.paths.resolve_project_paths` (CLI > `WFA_*` env var > relative default).
 - **Declarative batch launchers**: Each model launch script under `run_configs/<model>.py` defines a `ModelLaunchSpec` (with optional `model_args` and sequential `LaunchStageSpec` `stages`) and delegates to `run_configs.launcher.run_model_launcher` (invoked as `python -m run_configs.<model>`). Support inline list values in `base_args` and `model_args` for Cartesian hyperparameter sweeps.
 

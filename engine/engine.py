@@ -55,6 +55,8 @@ class Engine:
             include_train=train_cfg is not None,
             shuffle_val=False if train_cfg is None else train_cfg.shuffle_val,
             val_max_samples=None if train_cfg is None else train_cfg.max_samples,
+            test_time_percent=config.test_time_percent,
+            time_index_dir=config.time_index_dir,
         )
         self.metadata: DatasetMetadata = self._data.metadata
         try:
@@ -250,7 +252,8 @@ class Engine:
         if self.config.is_training:
             workspace.record_result(summary)
         else:
-            workspace.record_evaluation(summary, time_percent=100)
+            percent = self.config.test_time_percent
+            workspace.record_evaluation(summary, time_percent=100 if percent is None else percent)
         return eval_result.metrics
 
     def close(self) -> None:

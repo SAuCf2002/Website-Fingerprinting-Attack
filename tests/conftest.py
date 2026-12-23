@@ -125,6 +125,71 @@ def write_h5_split(
             handle.create_dataset("native_last_indexs", data=native_last_indexs)
 
 
+def write_atom18_split(
+    path: Path,
+    traces: list[list[tuple[float, float]]],
+    *,
+    time_index_path: Path | None = None,
+    fills: list[float] | None = None,
+) -> None:
+    """写入单个合成 ATOM18 划分文件及其逐包信息。
+
+    缓存矩阵的非空列统一填充常量哨兵值（不是真实统计量），便于区分"沿用缓存"与"重算"。
+
+    参数：
+        path (Path): 特征 `.h5` 目标路径。
+        traces (list[list[tuple[float, float]]]): 每条 trace 按时间升序的 `(时间戳秒, 带符号长度)`。
+        time_index_path (Path | None): 为 None 时逐包信息内嵌于特征文件（有防御数据的存放方式），
+            否则写入该独立索引文件（无防御数据的存放方式）。
+        fills (list[float] | None): 各样本缓存非空列的哨兵值；None 表示 `9 + 样本下标`。
+
+    返回：
+        None
+    """
+    capacity, limit, n = 8192, 5000, len(traces)
+    X = np.zeros((n, capacity, 18), dtype=np.float32)
+    records = np.zeros((n, limit, 2), dtype=np.float64)
+    bins = np.zeros((n, limit), dtype=np.int64)
+    counts = np.zeros(n, dtype=np.int32)
+    last = np.zeros(n, dtype=np.int64)
+    for i, trace in enumerate(traces):
+        count = len(trace)
+        records[i, :count] = trace
+        bins[i, :count] = np.floor((records[i, :count, 0] - records[i, 0, 0]) / 0.02).astype(np.int64)
+        counts[i] = count
+        retained = bins[i, :count][bins[i, :count] < capacity]
+        last[i] = retained[-1]
+        X[i, np.unique(retained)] = 9.0 + i if fills is None else fills[i]
+    y = np.arange(n, dtype=np.int64) % 2
+    ids = np.array([f"trace-{i}" for i in range(n)], dtype=h5py.string_dtype())
+
+    index_path = path if time_index_path is None else time_index_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as handle:
+        handle.attrs["representation_version"] = "atom18-20ms-v1"
+        handle.attrs["variant"] = "full"
+        handle.attrs["storage"] = "log1p"
+        handle.create_dataset("X", data=X, chunks=(1, capacity, 18), compression="gzip", compression_opts=1)
+        handle.create_dataset("y", data=y)
+        handle.create_dataset("last_indexs", data=last)
+        handle.create_dataset("source_trace_id", data=ids)
+    with h5py.File(index_path, "a") as handle:
+        handle.attrs["version"] = "native-atom-time-index-v2"
+        handle.attrs["prefix_protocol"] = (
+            "defended-first5000-native-exact-time-v1"
+            if time_index_path is None
+            else "undefended-first5000-native-exact-time-v2"
+        )
+        handle.create_dataset("records", data=records, chunks=(1, limit, 2), compression="gzip")
+        handle.create_dataset("native_bins", data=bins, chunks=(1, limit), compression="gzip")
+        handle.create_dataset("record_counts", data=counts)
+        if time_index_path is not None:
+            handle.create_dataset("y", data=y)
+            handle.create_dataset("last_indexs", data=last)
+            handle.create_dataset("source_trace_id", data=ids)
+
+
 def create_synthetic_dataset(
     dataset_dir: Path,
     *,
