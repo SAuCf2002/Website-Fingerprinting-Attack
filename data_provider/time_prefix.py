@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
+
+# 训练期随机前缀的百分比范围：每次读取在其中连续均匀抽取
+_TRAIN_PERCENT_MIN, _TRAIN_PERCENT_MAX = 10.0, 100.0
 
 _ATOM18_CAPACITY = 8192
 _ATOM18_CHANNELS = 18
@@ -40,6 +44,24 @@ def _check_same_rows(features: Any, index: Any, index_path: Path) -> None:
     for key in keys:
         if key not in features or key not in index or not np.array_equal(features[key][:], index[key][:]):
             raise ValueError(f"{index_path}: rows do not match the feature cache on {key!r}.")
+
+
+def draw_train_time_percent() -> float:
+    """抽取一次训练读取用的时间百分比。
+
+    使用时机：
+        `FeatureDataset` 开启训练期随机时间前缀时，每读一条样本调用一次。使用 PyTorch 的
+        全局随机流：单进程时由 `set_seed` 决定；多进程时 DataLoader 按同一基础种子为各
+        worker 分配独立的流，常驻 worker 的流跨 epoch 延续。
+
+    参数：
+        无
+
+    返回：
+        float: `[10, 100)` 内均匀分布的百分比；会推进当前进程的 PyTorch 随机状态。
+    """
+    fraction = torch.rand((), dtype=torch.float64).item()
+    return _TRAIN_PERCENT_MIN + (_TRAIN_PERCENT_MAX - _TRAIN_PERCENT_MIN) * fraction
 
 
 def rebuild_atom18_prefix(
@@ -120,19 +142,19 @@ class Atom18TimePrefix:
         """
         import h5py
 
-        self._source_path = feature_path if time_index_dir is None else time_index_dir / feature_path.name
+        self.source_path = feature_path if time_index_dir is None else time_index_dir / feature_path.name
         self._file: Any = None
-        if not self._source_path.is_file():
-            raise FileNotFoundError(f"Per-packet time index not found: expected {self._source_path}.")
+        if not self.source_path.is_file():
+            raise FileNotFoundError(f"Per-packet time index not found: expected {self.source_path}.")
 
         with (
             h5py.File(feature_path, "r", locking=False) as features,
-            h5py.File(self._source_path, "r", locking=False) as source,
+            h5py.File(self.source_path, "r", locking=False) as source,
         ):
             missing = [key for key in _PACKET_KEYS if key not in source]
             if missing:
                 raise ValueError(
-                    f"{self._source_path}: time truncation needs per-packet information, "
+                    f"{self.source_path}: time truncation needs per-packet information, "
                     f"but {missing} are missing."
                 )
             actual = {key: _attr_text(features, key) for key in _ATOM18_ATTRS}
@@ -145,7 +167,7 @@ class Atom18TimePrefix:
             version, protocol = _attr_text(source, "version"), _attr_text(source, "prefix_protocol")
             if version != _INDEX_VERSION or protocol not in _INDEX_PROTOCOLS:
                 raise ValueError(
-                    f"{self._source_path}: unsupported per-packet index "
+                    f"{self.source_path}: unsupported per-packet index "
                     f"(version={version!r}, prefix_protocol={protocol!r})."
                 )
             n = features["X"].shape[0]
@@ -156,12 +178,12 @@ class Atom18TimePrefix:
                 or source["native_bins"].shape != (n, _PACKET_LIMIT)
                 or source["record_counts"].shape != (n,)
             ):
-                raise ValueError(f"{self._source_path}: malformed per-packet datasets for {n} samples.")
+                raise ValueError(f"{self.source_path}: malformed per-packet datasets for {n} samples.")
             self._counts = np.asarray(source["record_counts"][:])
             if np.any((self._counts < 1) | (self._counts > _PACKET_LIMIT)):
-                raise ValueError(f"{self._source_path}: record_counts must lie in [1, {_PACKET_LIMIT}].")
+                raise ValueError(f"{self.source_path}: record_counts must lie in [1, {_PACKET_LIMIT}].")
             if time_index_dir is not None:
-                _check_same_rows(features, source, self._source_path)
+                _check_same_rows(features, source, self.source_path)
 
     def apply(
         self,
@@ -186,7 +208,7 @@ class Atom18TimePrefix:
         if self._file is None:
             import h5py
 
-            self._file = h5py.File(self._source_path, "r", locking=False)
+            self._file = h5py.File(self.source_path, "r", locking=False)
         count = int(self._counts[index])
         return rebuild_atom18_prefix(
             feature,

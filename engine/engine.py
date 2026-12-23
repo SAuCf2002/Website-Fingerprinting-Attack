@@ -57,6 +57,8 @@ class Engine:
             val_max_samples=None if train_cfg is None else train_cfg.max_samples,
             test_time_percent=config.test_time_percent,
             time_index_dir=config.time_index_dir,
+            train_time_prefix=train_cfg is not None and train_cfg.train_time_prefix,
+            prewarm_cache=config.prewarm_cache,
         )
         self.metadata: DatasetMetadata = self._data.metadata
         try:

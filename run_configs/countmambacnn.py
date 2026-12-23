@@ -25,7 +25,7 @@ COUNTMAMBACNN_BASE_ARGS: dict[str, ParamValue] = {
     "label_smoothing": "0.05",
     "use_amp": "True",
     "num_workers": "8",
-    "prefix_sampling": "True",
+    "train_time_prefix": "True",
     "redirect_output_to_checkpoint": "True",
 }
 

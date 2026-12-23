@@ -19,6 +19,7 @@ import engine.config as engine_config
 import run
 from data_provider import FeatureDataBundle, FeatureDataset
 from util.paths import resolve_project_paths
+from util.runtime import set_seed
 
 # 手工样例：(时间戳秒, 带符号长度)；20ms 分箱后依次落在列 0、0、2、2、2、5
 TRACE = [
@@ -320,3 +321,179 @@ def test_training_run_rejects_a_truncated_test_percentage(tmp_path: Path) -> Non
     """训练报告只记录全长指标；按百分比评估须用纯评估模式。"""
     with pytest.raises(ValueError, match="is_training"):
         run.main(_cli_argv(tmp_path, "--is_training", "True", "--test_time_percent", "50"))
+
+
+# 每秒一个包、时长 100s：可见末列直接反映抽到的百分比（p 落在 [s, s+1) 时末列对应第 s 秒）
+LINEAR_TRACE = [(float(second), 100.0) for second in range(101)]
+LINEAR_COLUMNS = {int(np.floor(second / 0.02)) for second in range(10, 100)}
+
+
+def _extents(masks: torch.Tensor) -> list[int]:
+    """由批量掩码还原各样本的 Valid Extent。"""
+    return (masks.sum(dim=1) - 1).tolist()
+
+
+def test_random_prefix_draws_a_fresh_percentage_on_every_read(tmp_path: Path) -> None:
+    """同一样本每次读取都在 10%–100% 内重新抽取百分比，截断位置之后清零。"""
+    write_atom18_split(tmp_path / "TRAIN.h5", [LINEAR_TRACE])
+    set_seed(3)
+
+    with FeatureDataset(root_path=tmp_path, flag="TRAIN", random_time_prefix=True) as dataset:
+        reads = [dataset[0] for _ in range(200)]
+
+    extents = [int(mask.sum()) - 1 for _, _, mask in reads]
+    assert set(extents) <= LINEAR_COLUMNS
+    # 连续均匀分布：两端都能取到，均值在区间中部（55s 附近即第 2750 列）
+    assert min(extents) < 1000 and max(extents) > 4500
+    assert 2300 < np.mean(extents) < 3200
+    for (feature, _, _), extent in zip(reads, extents):
+        assert not feature[extent + 1 :].any()
+
+
+def test_random_prefix_excludes_a_fixed_percentage(tmp_path: Path) -> None:
+    """随机百分比与固定百分比不能同时指定。"""
+    write_atom18_split(tmp_path / "TRAIN.h5", [TRACE])
+
+    with pytest.raises(ValueError, match="random_time_prefix"):
+        FeatureDataset(root_path=tmp_path, flag="TRAIN", time_percent=50, random_time_prefix=True)
+
+
+def _train_bundle(root: Path, **overrides) -> FeatureDataBundle:
+    """打开开启训练期随机时间前缀的数据束。"""
+    params = dict(
+        root_path=root,
+        data_type="MTAF",
+        batch_size=4,
+        num_workers=0,
+        pin_memory=False,
+        include_train=True,
+        train_time_prefix=True,
+    )
+    return FeatureDataBundle(**{**params, **overrides})
+
+
+def _two_epochs(root: Path, seed: int, num_workers: int) -> list[list[int]]:
+    """按给定种子读两个 epoch 的 TRAIN，返回每个 epoch 的 Valid Extent 序列。"""
+    set_seed(seed)
+    with _train_bundle(root, num_workers=num_workers) as bundle:
+        assert bundle.train_loader is not None
+        return [
+            [extent for _, _, mask in bundle.train_loader for extent in _extents(mask)]
+            for _ in range(2)
+        ]
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_random_prefix_is_reproducible_from_the_seed(tmp_path: Path, num_workers: int) -> None:
+    """相同种子逐 epoch 复现百分比；不同 epoch、不同种子各自重新抽取（含多进程加载）。"""
+    for split in ("TRAIN", "VALID", "TEST"):
+        write_atom18_split(tmp_path / f"{split}.h5", [LINEAR_TRACE] * 16)
+
+    first = _two_epochs(tmp_path, seed=11, num_workers=num_workers)
+
+    assert first == _two_epochs(tmp_path, seed=11, num_workers=num_workers)
+    assert first != _two_epochs(tmp_path, seed=12, num_workers=num_workers)
+    assert first[0] != first[1]
+    # 各样本、各 worker 独立抽取，不会共享同一随机流
+    assert len(set(first[0])) > 12
+
+
+def test_random_prefix_only_affects_training_batches(tmp_path: Path) -> None:
+    """验证、测试与评估准备用的 TRAIN 始终全长。"""
+    for split in ("TRAIN", "VALID", "TEST"):
+        write_atom18_split(tmp_path / f"{split}.h5", [LINEAR_TRACE] * 4)
+
+    with _train_bundle(tmp_path) as bundle:
+        assert bundle.train_loader is not None and bundle.val_loader is not None
+        assert max(_extents(next(iter(bundle.train_loader))[2])) < 5000
+        for loader in (bundle.val_loader, bundle.test_loader, bundle.get_eval_train_loader()):
+            assert _extents(next(iter(loader))[2]) == [5000] * 4
+
+
+def test_random_prefix_without_packet_information_is_rejected(tmp_path: Path) -> None:
+    """旧版缓存没有逐包信息时，训练直接报错。"""
+    for split in ("TRAIN", "VALID", "TEST"):
+        write_atom18_split(
+            tmp_path / f"{split}.h5", [TRACE] * 4, time_index_path=tmp_path / "index" / f"{split}.h5"
+        )
+
+    with pytest.raises(ValueError, match="per-packet"):
+        _train_bundle(tmp_path)
+    with _train_bundle(tmp_path, time_index_dir=tmp_path / "index") as bundle:
+        assert bundle.train_loader is not None
+
+
+def test_prewarm_reads_every_opened_file_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """可选预热顺序读完本次用到的特征缓存与逐包索引，且不改动任何文件。"""
+    for split in ("TRAIN", "VALID", "TEST"):
+        write_atom18_split(
+            tmp_path / f"{split}.h5", [TRACE] * 4, time_index_path=tmp_path / "index" / f"{split}.h5"
+        )
+    snapshot = _file_stats(tmp_path)
+    sizes = {path: size for path, (size, _) in snapshot.items()}
+    # 训练用到三个划分与 TRAIN 索引；纯评估只用到 TEST 与其索引
+    train_files = ["TRAIN.h5", "VALID.h5", "TEST.h5", "index/TRAIN.h5"]
+    eval_files = ["TEST.h5", "index/TEST.h5"]
+
+    with _train_bundle(tmp_path, time_index_dir=tmp_path / "index", prewarm_cache=True):
+        pass
+    train_log = capsys.readouterr().out
+    with _train_bundle(
+        tmp_path,
+        include_train=False,
+        train_time_prefix=False,
+        test_time_percent=50,
+        time_index_dir=tmp_path / "index",
+        prewarm_cache=True,
+    ):
+        pass
+    eval_log = capsys.readouterr().out
+
+    for log, names in ((train_log, train_files), (eval_log, eval_files)):
+        total = sum(sizes[str(tmp_path / name)] for name in names)
+        assert f"[Prewarm] {len(names)} files, {total} bytes" in log
+    assert _file_stats(tmp_path) == snapshot
+
+
+def test_cli_training_with_random_prefix_is_reproducible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--train_time_prefix` 训练闭环：训练批次被截断、验证与测试全长，同种子两次一致。"""
+    monkeypatch.setattr(engine_config, "get_model_class", lambda _name: _MaskProbe)
+    for split in ("TRAIN", "VALID", "TEST"):
+        write_atom18_split(tmp_path / "data" / "atom" / f"{split}.h5", [LINEAR_TRACE] * 4)
+    argv = _cli_argv(
+        tmp_path,
+        "--is_training", "True",
+        "--train_epochs", "2",
+        "--train_time_prefix", "True",
+        "--prewarm_cache", "True",
+    )
+
+    runs = []
+    for _ in range(2):
+        _MaskProbe.seen = []
+        metrics = run.main(argv)
+        runs.append((_MaskProbe.seen, dict(metrics[0])))
+
+    lengths = runs[0][0]
+    # 每个 epoch 依次为 2 个训练批与 2 个验证批，最后是 2 个测试批
+    train_lengths = lengths[0:4] + lengths[8:12]
+    assert all(length < 5001 for length in train_lengths)
+    assert lengths[4:8] + lengths[12:] == [5001] * 12
+    assert runs[0] == runs[1]
+
+
+def test_column_and_time_prefix_sampling_are_mutually_exclusive(tmp_path: Path) -> None:
+    """两种训练期前缀采样不能叠加。"""
+    with pytest.raises(ValueError, match="train_time_prefix"):
+        run.main(
+            _cli_argv(
+                tmp_path,
+                "--is_training", "True",
+                "--train_time_prefix", "True",
+                "--prefix_sampling", "True",
+            )
+        )
