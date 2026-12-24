@@ -294,3 +294,9 @@ def test_cuda_device_fails_fast_when_unavailable(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="CUDA"):
         Engine(config)
+
+
+def test_train_config_rejects_unknown_early_stop_mode() -> None:
+    """直接构造 `TrainConfig` 时拼错的早停模式立即报错，而非静默按 strict 处理。"""
+    with pytest.raises(ValueError, match="early_stop_mode"):
+        _make_train_config(early_stop_mode="Loose")

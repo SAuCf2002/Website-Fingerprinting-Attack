@@ -193,3 +193,64 @@ def test_cli_model_arg_seam_coercion_extra_tags_lazy_import_and_fail_fast(tmp_pa
         build_model("CountMambaCNN", meta_cmc, model_kwargs={"wtcm_num_rows": "abc", "mamba_factory": _FakeMamba3Block})
     with pytest.raises(ValueError):
         build_model("CountMambaCNN", meta_cmc, model_kwargs={"dropout": "nan_str", "mamba_factory": _FakeMamba3Block})
+
+
+def _log_run_argv(tmp_path: Path, *extra: str) -> list[str]:
+    """构造开启日志镜像的极小 DF 运行参数（同一 `tmp_path` 落到同一 Run Workspace）。"""
+    data_dir = tmp_path / "data" / "DF_Synth_Log"
+    if not data_dir.exists():
+        create_synthetic_dataset(data_dir, num_samples=4, seq_len=5000, num_class=2)
+    return [
+        "--model", "DF",
+        "--dataset_id", "DF_Synth_Log",
+        "--data_root", str(tmp_path / "data"),
+        "--checkpoint_root", str(tmp_path / "checkpoints"),
+        "--output_root", str(tmp_path / "results"),
+        "--device", "cpu",
+        "--train_epochs", "1",
+        "--batch_size", "2",
+        "--redirect_output_to_checkpoint", "True",
+        *extra,
+    ]
+
+
+def _read_process_log(tmp_path: Path) -> str:
+    """读取唯一 Run Workspace 中的 `process.txt`。"""
+    return next((tmp_path / "checkpoints").iterdir()).joinpath("process.txt").read_text(encoding="utf-8")
+
+
+def test_cli_eval_run_appends_to_training_log(tmp_path: Path) -> None:
+    """纯评估运行追加写日志，训练日志保留。"""
+    run.main(_log_run_argv(tmp_path, "--is_training", "True"))
+    train_log = _read_process_log(tmp_path)
+
+    run.main(_log_run_argv(tmp_path, "--is_training", "False"))
+
+    log = _read_process_log(tmp_path)
+    assert log.startswith(train_log)
+    assert "is_training: False" in log[len(train_log):]
+
+
+def test_cli_resume_run_appends_to_training_log(tmp_path: Path) -> None:
+    """续训运行追加写日志，此前的训练日志保留。"""
+    run.main(_log_run_argv(tmp_path, "--is_training", "True"))
+    train_log = _read_process_log(tmp_path)
+
+    run.main(_log_run_argv(tmp_path, "--is_training", "True", "--use_pretrained", "True"))
+
+    log = _read_process_log(tmp_path)
+    assert log.startswith(train_log)
+    assert "use_pretrained: True" in log[len(train_log):]
+
+
+def test_cli_fresh_training_overwrites_previous_log(tmp_path: Path) -> None:
+    """全新训练覆盖旧日志。"""
+    run.main(_log_run_argv(tmp_path, "--is_training", "True"))
+    log_path = next((tmp_path / "checkpoints").iterdir()) / "process.txt"
+    log_path.write_text("stale-log-marker\n", encoding="utf-8")
+
+    run.main(_log_run_argv(tmp_path, "--is_training", "True"))
+
+    log = _read_process_log(tmp_path)
+    assert "stale-log-marker" not in log
+    assert "is_training: True" in log
