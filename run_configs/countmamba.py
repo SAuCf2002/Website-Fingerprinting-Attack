@@ -2,6 +2,9 @@
 
 遵循 ADR-0002：仅声明 CountMamba 专属基础参数与预设数据集套件，并委托
 `run_configs.launcher` 顺序调用根目录统一入口 `run.py`。
+
+默认开启训练期随机时间前缀，数据集须带逐包信息（内嵌的 `events`）。没有逐包信息的旧数据集
+用 `-- --train_time_prefix False --prefix_sampling True` 改为按列数采样前缀。
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ COUNTMAMBA_BASE_ARGS: dict[str, ParamValue] = {
     "weight_decay": "0.01",
     "label_smoothing": "0.1",
     "num_workers": "4",
-    "prefix_sampling": "True",
+    "train_time_prefix": "True",
     "redirect_output_to_checkpoint": "True",
 }
 

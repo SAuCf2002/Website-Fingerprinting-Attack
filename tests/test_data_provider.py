@@ -11,6 +11,7 @@ from conftest import write_h5_split as _write_h5_split
 
 from data_provider import (
     DATASET_REGISTRY,
+    FULL_LENGTH,
     DatasetMetadata,
     FeatureDataBundle,
     FeatureDataset,
@@ -28,7 +29,7 @@ def test_h5_single_label_metadata_and_read_only(tmp_path: Path) -> None:
     before_files = set(tmp_path.iterdir())
     before_stat = (h5_path.stat().st_size, h5_path.stat().st_mtime_ns)
 
-    dataset = FeatureDataset(root_path=tmp_path, flag="TRAIN")
+    dataset = FeatureDataset(root_path=tmp_path, flag="TRAIN", time_selection=FULL_LENGTH, time_index_dir=None)
     try:
         meta = dataset.metadata
         assert isinstance(meta, DatasetMetadata)
@@ -56,8 +57,8 @@ def test_h5_single_label_metadata_and_read_only(tmp_path: Path) -> None:
     assert (h5_path.stat().st_size, h5_path.stat().st_mtime_ns) == before_stat
 
 
-def test_h5_multitab_metadata_and_default_full_mask(tmp_path: Path) -> None:
-    """验证多标签 H5 加载器正确推断 num_tabs，并在缺失 last_indexs 时默认全长有效。"""
+def test_h5_multitab_metadata_and_full_mask(tmp_path: Path) -> None:
+    """验证多标签 H5 加载器正确推断 num_tabs，末列下标的 Valid Extent 对应全长掩码。"""
     X = np.ones((5, 12, 1), dtype=np.float32)
     y = np.array(
         [
@@ -69,9 +70,9 @@ def test_h5_multitab_metadata_and_default_full_mask(tmp_path: Path) -> None:
         ],
         dtype=np.int64,
     )
-    _write_h5_split(tmp_path / "VALID.h5", X, y)
+    _write_h5_split(tmp_path / "VALID.h5", X, y, np.full(5, 11))
 
-    with FeatureDataset(root_path=tmp_path, flag="VAL") as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="VAL", time_selection=FULL_LENGTH, time_index_dir=None) as dataset:
         meta = dataset.metadata
         assert meta.num_class == 4
         assert meta.num_tabs == 2
@@ -103,6 +104,10 @@ def test_feature_data_bundle_training_mode_and_prepare_batch(tmp_path: Path) -> 
         num_workers=0,
         pin_memory=False,
         include_train=True,
+        train_time_selection=FULL_LENGTH,
+        test_time_selection=FULL_LENGTH,
+        time_index_dir=None,
+        prewarm_cache=False,
         val_max_samples=3,
     ) as bundle:
         assert bundle.metadata.num_samples == 5
@@ -128,8 +133,8 @@ def test_feature_data_bundle_eval_only_and_lazy_eval_train_loader(tmp_path: Path
     y_train = np.array([0, 1, 2, 0, 1], dtype=np.int64)
     X_test = np.zeros((3, 8, 1), dtype=np.float32)
     y_test = np.array([0, 1, 2], dtype=np.int64)
-    _write_h5_split(tmp_path / "TRAIN.h5", X_train, y_train)
-    _write_h5_split(tmp_path / "TEST.h5", X_test, y_test)
+    _write_h5_split(tmp_path / "TRAIN.h5", X_train, y_train, np.full(5, 7))
+    _write_h5_split(tmp_path / "TEST.h5", X_test, y_test, np.full(3, 7))
 
     with FeatureDataBundle(
         root_path=tmp_path,
@@ -138,6 +143,10 @@ def test_feature_data_bundle_eval_only_and_lazy_eval_train_loader(tmp_path: Path
         num_workers=0,
         pin_memory=False,
         include_train=False,
+        train_time_selection=FULL_LENGTH,
+        test_time_selection=FULL_LENGTH,
+        time_index_dir=None,
+        prewarm_cache=False,
     ) as bundle:
         assert bundle.train_loader is None
         assert bundle.val_loader is None
@@ -157,7 +166,7 @@ def test_feature_data_bundle_closes_opened_handles_on_partial_init_failure(tmp_p
     X = np.zeros((4, 8, 1), dtype=np.float32)
     y = np.array([0, 1, 0, 1], dtype=np.int64)
     train_path = tmp_path / "TRAIN.h5"
-    _write_h5_split(train_path, X, y)
+    _write_h5_split(train_path, X, y, np.full(4, 7))
 
     with pytest.raises(FileNotFoundError):
         FeatureDataBundle(
@@ -167,6 +176,10 @@ def test_feature_data_bundle_closes_opened_handles_on_partial_init_failure(tmp_p
             num_workers=0,
             pin_memory=False,
             include_train=True,
+            train_time_selection=FULL_LENGTH,
+            test_time_selection=FULL_LENGTH,
+            time_index_dir=None,
+            prewarm_cache=False,
         )
 
     # 若 TRAIN.h5 句柄未释放，Windows 下删除文件会抛出 PermissionError
@@ -177,7 +190,7 @@ def test_feature_data_bundle_closes_opened_handles_on_partial_init_failure(tmp_p
 def test_missing_dataset_file_raises_file_not_found(tmp_path: Path) -> None:
     """验证目录中缺少对应 .h5 文件时明确抛出 FileNotFoundError。"""
     with pytest.raises(FileNotFoundError):
-        FeatureDataset(root_path=tmp_path, flag="TEST")
+        FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None)
 
 
 def test_open_world_multitab_infers_num_tabs_across_all_rows_and_h5_is_picklable(tmp_path: Path) -> None:
@@ -185,9 +198,9 @@ def test_open_world_multitab_infers_num_tabs_across_all_rows_and_h5_is_picklable
     X = np.ones((3, 10, 1), dtype=np.float32)
     # 首行 0 个激活监控标签（开集背景样本），后续行有 2 个激活标签
     y = np.array([[0, 0, 0, 0], [1, 0, 1, 0], [0, 1, 0, 1]], dtype=np.int64)
-    _write_h5_split(tmp_path / "TEST.h5", X, y)
+    _write_h5_split(tmp_path / "TEST.h5", X, y, np.full(3, 9))
 
-    with FeatureDataset(root_path=tmp_path, flag="TEST") as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None) as dataset:
         assert dataset.metadata.num_tabs == 2
         assert dataset.metadata.is_multitab is True
 
@@ -205,9 +218,9 @@ def test_single_label_column_vector_shape_is_supported(tmp_path: Path) -> None:
     """验证单标签 (N, 1) 列向量存储格式可正确读取为标量 long 标签（兼容 NumPy 2.x）。"""
     X = np.zeros((3, 8, 1), dtype=np.float32)
     y = np.array([[0], [2], [1]], dtype=np.int64)
-    _write_h5_split(tmp_path / "TEST.h5", X, y)
+    _write_h5_split(tmp_path / "TEST.h5", X, y, np.full(3, 7))
 
-    with FeatureDataset(root_path=tmp_path, flag="TEST") as dataset:
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None) as dataset:
         assert dataset.metadata.num_class == 3
         assert dataset.metadata.num_tabs == 1
         assert dataset.metadata.is_multitab is False
@@ -250,6 +263,10 @@ def test_nd_layout_adapters_metadata_mask_eval_train_loader_and_build_model_inje
         num_workers=0,
         pin_memory=False,
         include_train=False,
+        train_time_selection=FULL_LENGTH,
+        test_time_selection=FULL_LENGTH,
+        time_index_dir=None,
+        prewarm_cache=False,
     ) as bundle:
         meta = bundle.metadata
         assert meta.feature_shape == sample_shape
@@ -286,10 +303,10 @@ def test_nd_layout_dimension_mismatch_and_invalid_last_indexs_fail_fast(tmp_path
     X_3d = np.zeros((3, 12, 2), dtype=np.float32)
     y = np.array([0, 1, 2], dtype=np.int64)
     h5_3d = tmp_path / "TRAIN.h5"
-    _write_h5_split(h5_3d, X_3d, y)
+    _write_h5_split(h5_3d, X_3d, y, np.full(3, 11))
 
     with pytest.raises(ValueError, match="4D"):
-        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TRAIN")
+        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TRAIN", time_selection=FULL_LENGTH, time_index_dir=None)
     # 句柄已正确关闭，删除文件不会在 Windows 下触发 PermissionError
     h5_3d.unlink()
 
@@ -298,7 +315,7 @@ def test_nd_layout_dimension_mismatch_and_invalid_last_indexs_fail_fast(tmp_path
     h5_bad = tmp_path / "TEST.h5"
     _write_h5_split(h5_bad, X_4d, y, last_indexs=np.array([0, 10, 5], dtype=np.int64))
     with pytest.raises(ValueError, match="last_indexs"):
-        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TEST")
+        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None)
     h5_bad.unlink()
 
 
@@ -307,7 +324,7 @@ def test_eval_train_loader_keeps_tail_batch_in_training_mode(tmp_path: Path) -> 
     X = np.zeros((5, 8, 1), dtype=np.float32)
     y = np.array([0, 1, 2, 0, 1], dtype=np.int64)
     for split in ("TRAIN", "VALID", "TEST"):
-        _write_h5_split(tmp_path / f"{split}.h5", X, y)
+        _write_h5_split(tmp_path / f"{split}.h5", X, y, np.full(5, 7))
 
     with FeatureDataBundle(
         root_path=tmp_path,
@@ -316,6 +333,10 @@ def test_eval_train_loader_keeps_tail_batch_in_training_mode(tmp_path: Path) -> 
         num_workers=0,
         pin_memory=False,
         include_train=True,
+        train_time_selection=FULL_LENGTH,
+        test_time_selection=FULL_LENGTH,
+        time_index_dir=None,
+        prewarm_cache=False,
     ) as bundle:
         # 训练 loader 启用 drop_last=True -> 仅产出 2 个满批（4 个样本）
         assert bundle.train_loader is not None
@@ -324,3 +345,40 @@ def test_eval_train_loader_keeps_tail_batch_in_training_mode(tmp_path: Path) -> 
         eval_train_loader = bundle.get_eval_train_loader()
         assert eval_train_loader is not bundle.train_loader
         assert sum(batch[0].shape[0] for batch in eval_train_loader) == 5
+
+
+def test_native_cache_mask_uses_native_last_indexs(tmp_path: Path) -> None:
+    """原生 Model Feature Dataset 中 `last_indexs` 是 Observation End Time，Valid Extent 取自 `native_last_indexs`。"""
+    X = np.zeros((2, 16, 1), dtype=np.float32)
+    y = np.array([0, 1], dtype=np.int64)
+    _write_h5_split(
+        tmp_path / "TEST.h5",
+        X,
+        y,
+        last_indexs=np.array([2.5, 9.75], dtype=np.float64),
+        native_last_indexs=np.array([11, 15], dtype=np.int32),
+    )
+
+    with FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None) as dataset:
+        assert [int(dataset[i][2].sum()) for i in range(2)] == [12, 16]
+        assert dataset[0][2][:12].all()
+
+
+def test_float_last_indexs_without_native_is_rejected(tmp_path: Path) -> None:
+    """缺少 `native_last_indexs` 时浮点 `last_indexs` 含义是秒，不得当作列下标。"""
+    X = np.zeros((2, 16, 1), dtype=np.float32)
+    y = np.array([0, 1], dtype=np.int64)
+    _write_h5_split(tmp_path / "TEST.h5", X, y, last_indexs=np.array([2.5, 9.75]))
+
+    with pytest.raises(ValueError, match="Observation End Time.*Valid Extent"):
+        FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None)
+
+
+def test_missing_last_indexs_is_rejected(tmp_path: Path) -> None:
+    """无任何 Valid Extent 字段时报错，不再把整条序列视为有效。"""
+    X = np.zeros((2, 16, 1), dtype=np.float32)
+    y = np.array([0, 1], dtype=np.int64)
+    _write_h5_split(tmp_path / "TEST.h5", X, y)
+
+    with pytest.raises(ValueError, match="Valid Extent.*Observation End Time"):
+        FeatureDataset(root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None)

@@ -20,6 +20,7 @@ from data_provider.dataset import (
     HolmesTAFDataset,
     TensorLayout,
 )
+from data_provider.time_prefix import FULL_LENGTH, RANDOM_PREFIX, TimeSelection
 
 __all__ = [
     "DATASET_REGISTRY",
@@ -27,9 +28,12 @@ __all__ = [
     "FeatureDataBundle",
     "FeatureDataset",
     "FeatureDatasetProtocol",
+    "FULL_LENGTH",
     "HOLMES_TAF_LAYOUT",
     "HolmesTAFDataset",
     "MTAF_LAYOUT",
+    "RANDOM_PREFIX",
     "TensorLayout",
+    "TimeSelection",
     "prepare_batch",
 ]

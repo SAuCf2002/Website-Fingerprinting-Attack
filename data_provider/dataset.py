@@ -1,7 +1,8 @@
 """严格只读的 Model Feature Dataset 加载器与显式元数据定义。
 
 本模块仅负责从已离线构建好的分块 `.h5` Model Feature Dataset 读取张量样本，
-不执行任何磁盘写入、防御模拟、在线随机截断或命令行参数反向修改。
+不执行任何磁盘写入、防御模拟或命令行参数反向修改。按时间百分比读取时的前缀截断
+（ADR-0005，选取方式见 `TimeSelection`）只在内存中进行，从不回写。
 """
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ from typing import Any
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+
+from data_provider.time_prefix import TimePrefix, TimeSelection, open_time_prefix
 
 # 支持的划分名规范化映射（外部可传 VAL/VALID/TRAIN/TEST 等大小写形式）
 _SPLIT_ALIASES: dict[str, str] = {
@@ -160,7 +163,8 @@ class FeatureDataset(Dataset):
 
     使用时机：
         训练、验证和测试阶段按需逐块读取已离线生成好的分块 `.h5` 特征数据集
-        （含 `X`、`y` 及可选 `last_indexs`）。
+        （含 `X`、`y`，以及给出 Valid Extent 的 `native_last_indexs` 或整数 `last_indexs`；
+        原生数据集的 `last_indexs` 是 Observation End Time，此时只读 `native_last_indexs`）。
         支持上下文管理器或显式 `close()` 释放 HDF5 文件句柄，并兼容多进程 DataLoader。
     """
 
@@ -171,6 +175,8 @@ class FeatureDataset(Dataset):
         max_samples: int | float | None = None,
         *,
         layout: TensorLayout = MTAF_LAYOUT,
+        time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
     ) -> None:
         """初始化只读 HDF5 特征数据集并提取显式 `DatasetMetadata`。
 
@@ -180,10 +186,15 @@ class FeatureDataset(Dataset):
             max_samples (int | float | None): 可选只读样本截断上限（`None` 为全量，
                 `(0, 1]` 浮点为比例，`> 1` 为绝对条数）。
             layout (TensorLayout): 特征张量 `X` 的维度布局描述，默认 3D `MTAF_LAYOUT`。
+            time_selection (TimeSelection): 本划分的时间前缀选取方式（全长、固定百分比或逐次
+                随机抽取）。
+            time_index_dir (str | os.PathLike[str] | None): 独立逐包索引目录；`None` 表示
+                逐包信息内嵌于数据文件。仅在需要时间截断且数据文件不内嵌时读取。
 
         返回：
-            None: 若目录中不存在对应的 `.h5` 文件抛出 `FileNotFoundError`；若维度或
-                `last_indexs` 越界则关闭句柄并抛出 `ValueError`。
+            None: 若目录中不存在对应的 `.h5` 文件抛出 `FileNotFoundError`；若张量维度不符，
+                或 Valid Extent 缺失、非整数、越界，则关闭句柄并抛出 `ValueError`。
+                要求时间截断但缺少可用的逐包信息时同样报错。
         """
         self.root_path = Path(root_path)
         self.flag = normalize_split_flag(flag)
@@ -192,7 +203,9 @@ class FeatureDataset(Dataset):
         self._h5_file: Any = None
         self._X: Any = None
         self._y: np.ndarray
-        self._last_indexs: np.ndarray | None = None
+        self._valid_extents: np.ndarray
+        self._time_selection = time_selection
+        self._time_prefix: TimePrefix | None = None
 
         if not self._h5_path.is_file():
             raise FileNotFoundError(
@@ -201,7 +214,15 @@ class FeatureDataset(Dataset):
 
         h5_file, x_dataset = self._ensure_h5_open()
         y_all = np.asarray(h5_file["y"][:])
-        last_all = np.asarray(h5_file["last_indexs"][:]) if "last_indexs" in h5_file else None
+        # 原生数据集的 last_indexs 是 Observation End Time，Valid Extent 另存于 native_last_indexs
+        extent_key = "native_last_indexs" if "native_last_indexs" in h5_file else "last_indexs"
+        if extent_key not in h5_file:
+            self.close()
+            raise ValueError(
+                f"{self._h5_path}: cannot determine the Valid Extent: neither native_last_indexs "
+                "nor an integer last_indexs is present (an Observation End Time cannot replace it)."
+            )
+        extent_all = np.asarray(h5_file[extent_key][:])
 
         if x_dataset.ndim != self._layout.ndim:
             shape = x_dataset.shape
@@ -219,25 +240,41 @@ class FeatureDataset(Dataset):
         num_channels = int(x_dataset.shape[self._layout.channel_axis])
         feature_shape = tuple(int(dim) for dim in x_dataset.shape[1:])
 
-        if last_all is not None:
-            if last_all.ndim != 1 or last_all.shape[0] != total_samples:
-                self.close()
-                raise ValueError(
-                    f"Expected 1D last_indexs of length {total_samples}, got shape {last_all.shape}."
-                )
-            if bool(np.any((last_all < 0) | (last_all >= seq_len))):
-                min_idx = int(np.min(last_all))
-                max_idx = int(np.max(last_all))
-                self.close()
-                raise ValueError(
-                    f"last_indexs must lie in [0, {seq_len - 1}], got range [{min_idx}, {max_idx}]."
-                )
+        if extent_all.ndim != 1 or extent_all.shape[0] != total_samples:
+            self.close()
+            raise ValueError(
+                f"Expected 1D {extent_key} (Valid Extent) of length {total_samples}, "
+                f"got shape {extent_all.shape}."
+            )
+        if not np.issubdtype(extent_all.dtype, np.integer):
+            self.close()
+            raise ValueError(
+                f"{self._h5_path}: {extent_key} has dtype {extent_all.dtype}, so it may hold "
+                "Observation End Time (seconds) rather than the Valid Extent; "
+                "an integer Valid Extent column index is required."
+            )
+        if bool(np.any((extent_all < 0) | (extent_all >= seq_len))):
+            min_idx = int(np.min(extent_all))
+            max_idx = int(np.max(extent_all))
+            self.close()
+            raise ValueError(
+                f"{extent_key} (Valid Extent) must lie in [0, {seq_len - 1}], "
+                f"got range [{min_idx}, {max_idx}]."
+            )
 
         # 始终基于全量标签推导类别数，防止 max_samples 截断子集丢失类别总数信息
         num_class, num_tabs, is_multitab = _infer_label_metadata(y_all)
         self._num_samples = _resolve_sample_limit(total_samples, max_samples)
         self._y = y_all[: self._num_samples]
-        self._last_indexs = None if last_all is None else last_all[: self._num_samples]
+        self._valid_extents = extent_all[: self._num_samples]
+
+        if time_selection.truncates:
+            index_dir = None if time_index_dir is None else Path(time_index_dir)
+            try:
+                self._time_prefix = open_time_prefix(self._h5_path, index_dir)
+            except Exception:
+                self.close()
+                raise
 
         self._metadata = DatasetMetadata(
             num_class=num_class,
@@ -263,6 +300,23 @@ class FeatureDataset(Dataset):
             DatasetMetadata: 不可变数据集元数据对象。
         """
         return self._metadata
+
+    @property
+    def source_files(self) -> tuple[Path, ...]:
+        """本数据集读取时会访问的全部文件。
+
+        使用时机：
+            `FeatureDataBundle` 做页缓存预热前收集文件清单。
+
+        参数：
+            无
+
+        返回：
+            tuple[Path, ...]: 数据划分文件，以及时间截断所用的独立逐包索引（若有）。
+        """
+        if self._time_prefix is None or self._time_prefix.source_path == self._h5_path:
+            return (self._h5_path,)
+        return (self._h5_path, self._time_prefix.source_path)
 
     def _ensure_h5_open(self) -> tuple[Any, Any]:
         """按需打开底层只读 HDF5 文件句柄（兼容多进程 DataLoader 懒打开）。
@@ -318,6 +372,10 @@ class FeatureDataset(Dataset):
         """
         _, x_dataset = self._ensure_h5_open()
         raw_x = np.array(x_dataset[index], dtype=np.float32, copy=True)
+        extent = int(self._valid_extents[index])
+        if self._time_prefix is not None:
+            percent = self._time_selection.percent_for_read()
+            raw_x, extent = self._time_prefix.apply(index, raw_x, extent, percent)
         feature = torch.from_numpy(raw_x)
 
         if self._metadata.is_multitab:
@@ -328,12 +386,8 @@ class FeatureDataset(Dataset):
 
         seq_len = self._metadata.seq_len
         padding_mask = torch.zeros(seq_len, dtype=torch.bool)
-        if self._last_indexs is None:
-            padding_mask[:] = True
-        else:
-            # last_index 为闭区间末位索引，因此有效长度是 last_index + 1，并裁剪到 [0, seq_len]
-            valid_end = min(max(int(self._last_indexs[index]) + 1, 0), seq_len)
-            padding_mask[:valid_end] = True
+        # Valid Extent 是闭区间末位列下标（构造期已校验范围），有效长度为其 + 1
+        padding_mask[: extent + 1] = True
 
         return feature, label, padding_mask
 
@@ -353,6 +407,8 @@ class FeatureDataset(Dataset):
             self._h5_file.close()
             self._h5_file = None
             self._X = None
+        if self._time_prefix is not None:
+            self._time_prefix.close()
 
     def __enter__(self) -> FeatureDataset:
         """进入上下文管理器并返回当前数据集实例。"""
@@ -376,6 +432,9 @@ class HolmesTAFDataset(FeatureDataset):
         root_path: str | os.PathLike[str],
         flag: str = "TRAIN",
         max_samples: int | float | None = None,
+        *,
+        time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
     ) -> None:
         """以 4D `HOLMES_TAF_LAYOUT` 初始化只读 HDF5 特征数据集。
 
@@ -383,6 +442,8 @@ class HolmesTAFDataset(FeatureDataset):
             root_path (str | os.PathLike[str]): 包含 `TRAIN.h5`/`VALID.h5`/`TEST.h5` 的目录路径。
             flag (str): 数据划分标识（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`），默认 `'TRAIN'`。
             max_samples (int | float | None): 可选只读样本截断上限。
+            time_selection (TimeSelection): 同 `FeatureDataset`。
+            time_index_dir (str | os.PathLike[str] | None): 同 `FeatureDataset`。
 
         返回：
             None
@@ -392,4 +453,6 @@ class HolmesTAFDataset(FeatureDataset):
             flag=flag,
             max_samples=max_samples,
             layout=HOLMES_TAF_LAYOUT,
+            time_selection=time_selection,
+            time_index_dir=time_index_dir,
         )

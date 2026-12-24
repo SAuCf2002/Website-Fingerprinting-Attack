@@ -54,6 +54,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选具体 Model Feature Dataset 目录；未指定时默认取 <data_root>/<dataset_id>",
     )
 
+    # 读取时时间前缀截断（ADR-0005；严格只读）
+    parser.add_argument(
+        "--test_time_percent",
+        type=float,
+        default=100.0,
+        help="TEST 按单条 trace 自身时长保留的百分比 (0, 100]；低于 100 仅支持纯评估模式",
+    )
+    parser.add_argument(
+        "--time_index_dir",
+        type=str,
+        default=None,
+        help="独立逐包索引目录（含同名 .h5 划分）；数据文件自带逐包信息时忽略",
+    )
+
+    parser.add_argument(
+        "--train_time_prefix",
+        type=str2bool,
+        default=False,
+        help="训练期每次读取样本都在 10%%~100%% 内随机抽取时间百分比并截断（需逐包信息）",
+    )
+    parser.add_argument(
+        "--prewarm_cache",
+        type=str2bool,
+        default=False,
+        help="开始前顺序只读通读本次用到的数据文件以预热页缓存（默认关闭）",
+    )
+
     # 三级路径注入参数（CLI > 环境变量 > 相对默认目录）
     parser.add_argument("--data_root", type=str, default=None, help="数据集根目录（覆盖 WFA_DATA_ROOT）")
     parser.add_argument("--checkpoint_root", type=str, default=None, help="权重根目录（覆盖 WFA_CHECKPOINT_ROOT）")
@@ -180,6 +207,7 @@ def _build_engine_config(
             max_samples=args.max_samples,
             prefix_sampling=args.prefix_sampling,
             min_prefix_len=args.min_prefix_len,
+            train_time_prefix=args.train_time_prefix,
         )
         if args.is_training
         else None
@@ -192,9 +220,12 @@ def _build_engine_config(
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         use_amp=args.use_amp,
+        prewarm_cache=args.prewarm_cache,
         dump_probs_path=dump_probs_path,
         train=train_config,
         model_kwargs=resolved_model_kwargs,
+        test_time_percent=args.test_time_percent,
+        time_index_dir=Path(args.time_index_dir).expanduser() if args.time_index_dir else None,
     )
 
 

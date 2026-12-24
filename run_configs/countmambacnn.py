@@ -1,7 +1,12 @@
-"""CountMambaCNN（ATOM18 / 17 行兼容）扁平批量启动脚本。
+"""CountMambaCNN（ATOM18）扁平批量启动脚本。
 
 遵循 ADR-0002：仅声明 CountMambaCNN 专属基础参数与预设数据集套件，并委托
 `run_configs.launcher` 顺序调用根目录统一入口 `run.py`。
+
+默认开启训练期随机时间前缀，数据集须带逐包信息：有防御的 ATOM18 数据集内嵌，无防御的须追加
+`-- --time_index_dir <独立索引目录>`（自带逐包信息的数据集会忽略它，整套可一次运行）。
+没有逐包信息的旧数据集（含 17 行表示，时间截断不支持）用
+`-- --train_time_prefix False --prefix_sampling True` 改为按列数采样前缀。
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ COUNTMAMBACNN_BASE_ARGS: dict[str, ParamValue] = {
     "label_smoothing": "0.05",
     "use_amp": "True",
     "num_workers": "8",
-    "prefix_sampling": "True",
+    "train_time_prefix": "True",
     "redirect_output_to_checkpoint": "True",
 }
 

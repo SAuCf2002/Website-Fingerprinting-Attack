@@ -6,6 +6,9 @@ HDF5 文件句柄统一释放以及数据集类型注册表收口为单一深模
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Protocol, cast
 
 import torch
@@ -17,6 +20,7 @@ from data_provider.dataset import (
     HolmesTAFDataset,
     normalize_split_flag,
 )
+from data_provider.time_prefix import FULL_LENGTH, TimeSelection
 
 
 class FeatureDatasetProtocol(Protocol):
@@ -32,7 +36,13 @@ class FeatureDatasetProtocol(Protocol):
         root_path: str | os.PathLike[str],
         flag: str = "TRAIN",
         max_samples: int | float | None = None,
+        *,
+        time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
     ) -> None: ...
+
+    @property
+    def source_files(self) -> tuple[Path, ...]: ...
 
     @property
     def metadata(self) -> DatasetMetadata: ...
@@ -78,6 +88,19 @@ def prepare_batch(
     )
 
 
+def _prewarm_files(paths: Iterable[Path]) -> None:
+    """按顺序只读通读各文件一遍使其进入页缓存，并打印文件数、字节数与耗时。"""
+    buffer = bytearray(16 * 1024 * 1024)
+    files = list(dict.fromkeys(paths))
+    total = 0
+    start = time.perf_counter()
+    for path in files:
+        with open(path, "rb", buffering=0) as handle:
+            while read := handle.readinto(buffer):
+                total += read
+    print(f"[Prewarm] {len(files)} files, {total} bytes in {time.perf_counter() - start:.1f}s")
+
+
 class FeatureDataBundle:
     """多划分只读 Model Feature Dataset 运行时句柄（`data_provider/` 对外核心深模块）。
 
@@ -101,6 +124,10 @@ class FeatureDataBundle:
         include_train: bool,
         shuffle_val: bool = False,
         val_max_samples: int | float | None = None,
+        train_time_selection: TimeSelection,
+        test_time_selection: TimeSelection,
+        time_index_dir: str | os.PathLike[str] | None,
+        prewarm_cache: bool,
     ) -> None:
         """初始化只读数据划分并聚合显式 `DatasetMetadata`。
 
@@ -113,6 +140,11 @@ class FeatureDataBundle:
             include_train (bool): 是否打开训练与验证划分；False 表示纯评估模式。
             shuffle_val (bool): 验证集是否打乱样本，默认 False。
             val_max_samples (int | float | None): 仅作用于验证集的可选只读样本数上限。
+            train_time_selection (TimeSelection): 仅作用于训练批次的时间前缀（ADR-0005）；VALID
+                与评估准备用的 TRAIN 始终全长。纯评估模式不使用。
+            test_time_selection (TimeSelection): 仅作用于测试集的时间前缀。
+            time_index_dir (str | os.PathLike[str] | None): 独立逐包索引目录；`None` 表示内嵌。
+            prewarm_cache (bool): 打开划分后是否顺序只读通读本次用到的文件以预热页缓存。
 
         返回：
             None: 参数非法抛出 `ValueError`；缺少 `.h5` 文件抛出 `FileNotFoundError` 并释放已打开句柄。
@@ -130,9 +162,12 @@ class FeatureDataBundle:
         self._batch_size = batch_size
         self._num_workers = num_workers
         self._pin_memory = pin_memory
+        self._train_time_selection = train_time_selection
+        self._time_index_dir = time_index_dir
 
         self._train_dataset: FeatureDatasetProtocol | None = None
         self._train_loader: DataLoader | None = None
+        self._eval_train_dataset: FeatureDatasetProtocol | None = None
         self._eval_train_loader: DataLoader | None = None
         self._val_dataset: FeatureDatasetProtocol | None = None
         self._val_loader: DataLoader | None = None
@@ -145,18 +180,24 @@ class FeatureDataBundle:
                     "TRAIN",
                     shuffle=True,
                     drop_last=True,
+                    time_selection=train_time_selection,
                 )
                 self._val_dataset, self._val_loader = self._open_split(
                     "VALID",
                     shuffle=shuffle_val,
                     drop_last=False,
+                    time_selection=FULL_LENGTH,
                     max_samples=val_max_samples,
                 )
             self._test_dataset, self._test_loader = self._open_split(
                 "TEST",
                 shuffle=False,
                 drop_last=False,
+                time_selection=test_time_selection,
             )
+            if prewarm_cache:
+                opened = (self._train_dataset, self._val_dataset, self._test_dataset)
+                _prewarm_files(path for ds in opened if ds is not None for path in ds.source_files)
         except Exception:
             # 任一划分打开失败时立即回收此前已打开的 HDF5 句柄，避免句柄泄漏
             self.close()
@@ -174,6 +215,7 @@ class FeatureDataBundle:
         *,
         shuffle: bool,
         drop_last: bool,
+        time_selection: TimeSelection,
         max_samples: int | float | None = None,
     ) -> tuple[FeatureDatasetProtocol, DataLoader]:
         """按显式策略打开单个只读划分并构造对应 PyTorch DataLoader。
@@ -185,6 +227,7 @@ class FeatureDataBundle:
             flag (str): 数据划分名称（`'TRAIN'`、`'VAL'`/`'VALID'`、`'TEST'`）。
             shuffle (bool): 是否打乱样本顺序。
             drop_last (bool): 是否丢弃最后一个不足 `batch_size` 的尾批。
+            time_selection (TimeSelection): 本划分的时间前缀选取方式。
             max_samples (int | float | None): 可选只读样本数上限。
 
         返回：
@@ -195,6 +238,8 @@ class FeatureDataBundle:
             root_path=self._root_path,
             flag=normalized_flag,
             max_samples=max_samples,
+            time_selection=time_selection,
+            time_index_dir=self._time_index_dir,
         )
         loader = self._build_loader(dataset, shuffle=shuffle, drop_last=drop_last)
         return dataset, loader
@@ -254,11 +299,13 @@ class FeatureDataBundle:
             DataLoader: 已就绪的训练集 DataLoader。
         """
         if self._eval_train_loader is None:
-            if self._train_dataset is None:
-                self._train_dataset, self._eval_train_loader = self._open_split(
+            # 训练用 TRAIN 会随机截断时，评估准备须另开一个全长读取的只读实例
+            if self._train_dataset is None or self._train_time_selection.truncates:
+                self._eval_train_dataset, self._eval_train_loader = self._open_split(
                     "TRAIN",
                     shuffle=False,
                     drop_last=False,
+                    time_selection=FULL_LENGTH,
                 )
             else:
                 # 训练模式复用已打开的只读 TRAIN 数据集，但独立构造不打乱、不丢尾批的评估 loader
@@ -281,7 +328,7 @@ class FeatureDataBundle:
         返回：
             None
         """
-        for attr in ("_train_dataset", "_val_dataset", "_test_dataset"):
+        for attr in ("_train_dataset", "_eval_train_dataset", "_val_dataset", "_test_dataset"):
             dataset = getattr(self, attr, None)
             if dataset is not None:
                 dataset.close()

@@ -8,7 +8,13 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from data_provider import DatasetMetadata, FeatureDataBundle
+from data_provider import (
+    FULL_LENGTH,
+    RANDOM_PREFIX,
+    DatasetMetadata,
+    FeatureDataBundle,
+    TimeSelection,
+)
 from engine.config import EngineConfig, build_model
 from engine.eval_loop import EvalResult, LoopContext, run_eval_loop
 from engine.hooks import ModelHooks
@@ -55,6 +61,12 @@ class Engine:
             include_train=train_cfg is not None,
             shuffle_val=False if train_cfg is None else train_cfg.shuffle_val,
             val_max_samples=None if train_cfg is None else train_cfg.max_samples,
+            train_time_selection=(
+                RANDOM_PREFIX if train_cfg is not None and train_cfg.train_time_prefix else FULL_LENGTH
+            ),
+            test_time_selection=TimeSelection(config.test_time_percent),
+            time_index_dir=config.time_index_dir,
+            prewarm_cache=config.prewarm_cache,
         )
         self.metadata: DatasetMetadata = self._data.metadata
         try:
@@ -250,7 +262,7 @@ class Engine:
         if self.config.is_training:
             workspace.record_result(summary)
         else:
-            workspace.record_evaluation(summary, time_percent=100)
+            workspace.record_evaluation(summary, time_percent=self.config.test_time_percent)
         return eval_result.metrics
 
     def close(self) -> None:

@@ -59,6 +59,7 @@ def make_train_config(**overrides: Any) -> TrainConfig:
         max_samples=None,
         prefix_sampling=False,
         min_prefix_len=1,
+        train_time_prefix=False,
     )
     return replace(base, **overrides) if overrides else base
 
@@ -90,6 +91,9 @@ def make_engine_config(
         batch_size=2,
         num_workers=0,
         use_amp=False,
+        prewarm_cache=False,
+        test_time_percent=100.0,
+        time_index_dir=None,
         dump_probs_path=None,
         train=train_cfg,
     )
@@ -101,6 +105,7 @@ def write_h5_split(
     X: np.ndarray,
     y: np.ndarray,
     last_indexs: np.ndarray | None = None,
+    native_last_indexs: np.ndarray | None = None,
 ) -> None:
     """在指定路径写入单个合成 HDF5 Model Feature Dataset 划分文件。
 
@@ -108,7 +113,9 @@ def write_h5_split(
         path (Path): 目标 `.h5` 文件路径（如 `TRAIN.h5`）。
         X (np.ndarray): 特征张量，形状 `(N, L, C)`，会被转换为 `float32`。
         y (np.ndarray): 标签数组（单标签 `(N,)` 或多标签 `(N, num_class)`）。
-        last_indexs (np.ndarray | None): 可选有效前缀末位闭区间索引 `(N,)`。
+        last_indexs (np.ndarray | None): 可选 `(N,)`，按原 dtype 写入：整数为 Valid Extent
+            列下标，浮点为原生数据集的 Observation End Time（秒）。
+        native_last_indexs (np.ndarray | None): 可选原生数据集的 Valid Extent 列下标 `(N,)`。
 
     返回：
         None
@@ -117,7 +124,125 @@ def write_h5_split(
         handle.create_dataset("X", data=X.astype(np.float32))
         handle.create_dataset("y", data=y)
         if last_indexs is not None:
-            handle.create_dataset("last_indexs", data=last_indexs.astype(np.int64))
+            handle.create_dataset("last_indexs", data=last_indexs)
+        if native_last_indexs is not None:
+            handle.create_dataset("native_last_indexs", data=native_last_indexs)
+
+
+def write_atom18_split(
+    path: Path,
+    traces: list[list[tuple[float, float]]],
+    *,
+    time_index_path: Path | None = None,
+    fills: list[float] | None = None,
+) -> None:
+    """写入单个合成 ATOM18 划分文件及其逐包信息。
+
+    特征矩阵的非空列统一填充常量哨兵值（不是真实统计量），便于区分"沿用存储值"与"重算"。
+
+    参数：
+        path (Path): 特征 `.h5` 目标路径。
+        traces (list[list[tuple[float, float]]]): 每条 trace 按时间升序的 `(时间戳秒, 带符号长度)`。
+        time_index_path (Path | None): 为 None 时逐包信息内嵌于特征文件（有防御数据的存放方式），
+            否则写入该独立索引文件（无防御数据的存放方式）。
+        fills (list[float] | None): 各样本非空列的哨兵值；None 表示 `9 + 样本下标`。
+
+    返回：
+        None
+    """
+    capacity, limit, n = 8192, 5000, len(traces)
+    X = np.zeros((n, capacity, 18), dtype=np.float32)
+    records = np.zeros((n, limit, 2), dtype=np.float64)
+    bins = np.zeros((n, limit), dtype=np.int64)
+    counts = np.zeros(n, dtype=np.int32)
+    last = np.zeros(n, dtype=np.int64)
+    for i, trace in enumerate(traces):
+        count = len(trace)
+        records[i, :count] = trace
+        bins[i, :count] = np.floor((records[i, :count, 0] - records[i, 0, 0]) / 0.02).astype(np.int64)
+        counts[i] = count
+        retained = bins[i, :count][bins[i, :count] < capacity]
+        last[i] = retained[-1]
+        X[i, np.unique(retained)] = 9.0 + i if fills is None else fills[i]
+    y = np.arange(n, dtype=np.int64) % 2
+    ids = np.array([f"trace-{i}" for i in range(n)], dtype=h5py.string_dtype())
+
+    index_path = path if time_index_path is None else time_index_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as handle:
+        handle.attrs["representation_version"] = "atom18-20ms-v1"
+        handle.attrs["variant"] = "full"
+        handle.attrs["storage"] = "log1p"
+        handle.create_dataset("X", data=X, chunks=(1, capacity, 18), compression="gzip", compression_opts=1)
+        handle.create_dataset("y", data=y)
+        handle.create_dataset("last_indexs", data=last)
+        handle.create_dataset("source_trace_id", data=ids)
+    with h5py.File(index_path, "a") as handle:
+        handle.attrs["version"] = "native-atom-time-index-v2"
+        handle.attrs["prefix_protocol"] = (
+            "defended-first5000-native-exact-time-v1"
+            if time_index_path is None
+            else "undefended-first5000-native-exact-time-v2"
+        )
+        handle.create_dataset("records", data=records, chunks=(1, limit, 2), compression="gzip")
+        handle.create_dataset("native_bins", data=bins, chunks=(1, limit), compression="gzip")
+        handle.create_dataset("record_counts", data=counts)
+        if time_index_path is not None:
+            handle.create_dataset("y", data=y)
+            handle.create_dataset("last_indexs", data=last)
+            handle.create_dataset("source_trace_id", data=ids)
+
+
+# 原生 Model Feature Dataset 逐包 `events` 的字段布局（与原版一致）
+DIRECTION_EVENTS = np.dtype([("raw_time", "<f8"), ("direction", "i1")])
+COUNT_MATRIX_EVENTS = np.dtype(
+    [("raw_time", "<f8"), ("native_bin", "<u2"), ("code", "u1"), ("cluster_count", "<u2"), ("length", "<f4")]
+)
+
+
+def write_native_split(
+    path: Path,
+    traces: list[list[tuple[float, float]]],
+    *,
+    events_dtype: np.dtype,
+    sample_shape: tuple[int, int],
+) -> None:
+    """写入单个合成原生数据集划分文件（逐包 `events` 内嵌）。
+
+    特征矩阵统一填充哨兵值 7（不是真实特征），便于区分"沿用存储值"与"按可见包重建"。
+
+    参数：
+        path (Path): 目标 `.h5` 文件路径。
+        traces (list[list[tuple[float, float]]]): 每条 trace 按原始文件顺序的 `(时间戳秒, 带符号长度)`；
+            时间戳允许乱序。
+        events_dtype (np.dtype): `events` 的字段布局；`direction`/`length` 字段由带符号长度填写。
+        sample_shape (tuple[int, int]): 单条特征矩阵形状。
+
+    返回：
+        None
+    """
+    n, limit = len(traces), 5000
+    events = np.zeros((n, limit), dtype=events_dtype)
+    counts = np.array([len(trace) for trace in traces], dtype=np.int32)
+    for i, trace in enumerate(traces):
+        times, lengths = np.array(trace).T
+        events["raw_time"][i, : len(trace)] = times
+        if "direction" in (events_dtype.names or ()):
+            events["direction"][i, : len(trace)] = np.sign(lengths)
+        if "length" in (events_dtype.names or ()):
+            events["length"][i, : len(trace)] = lengths
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as handle:
+        handle.attrs["prefix_protocol"] = "defended-first5000-native-exact-time-v1"
+        handle.create_dataset("X", data=np.full((n, *sample_shape), 7.0, dtype=np.float32), compression="gzip")
+        handle.create_dataset("y", data=np.arange(n, dtype=np.int64) % 2)
+        handle.create_dataset("events", data=events, chunks=(1, limit), compression="gzip")
+        handle.create_dataset("record_counts", data=counts)
+        handle.create_dataset("min_times", data=np.array([min(t for t, _ in trace) for trace in traces]))
+        handle.create_dataset("last_indexs", data=np.array([max(t for t, _ in trace) for trace in traces]))
+        handle.create_dataset("native_last_indexs", data=counts - 1)
 
 
 def create_synthetic_dataset(

@@ -40,6 +40,8 @@ class TrainConfig:
     max_samples: int | float | None
     prefix_sampling: bool
     min_prefix_len: int
+    # 训练期按时间百分比随机截断（ADR-0005），与按列数的 prefix_sampling 互斥
+    train_time_prefix: bool
 
     def __post_init__(self) -> None:
         if self.gradient_accumulation_steps < 1:
@@ -48,6 +50,8 @@ class TrainConfig:
             )
         if self.min_prefix_len < 1:
             raise ValueError(f"min_prefix_len must be >= 1, got {self.min_prefix_len}.")
+        if self.train_time_prefix and self.prefix_sampling:
+            raise ValueError("train_time_prefix and prefix_sampling cannot both be enabled.")
 
 
 @dataclass(frozen=True)
@@ -57,7 +61,7 @@ class EngineConfig:
     使用时机：
         由 `run.py` 解析命令行参数后组装，或由测试代码直接构造并传入 `Engine`。
         - 训练模式：`train` 为非空 `TrainConfig` 实例；
-        - 纯评估模式：`train=None`（仅需填写 7 个通用必填字段）。
+        - 纯评估模式：`train=None`（仅需填写 10 个通用必填字段）。
     """
 
     model: str
@@ -67,13 +71,23 @@ class EngineConfig:
     batch_size: int
     num_workers: int
     use_amp: bool
+    # 打开数据后顺序通读所用文件以预热页缓存
+    prewarm_cache: bool
+    # 测试集时间百分比（100 即全长）与独立逐包索引目录（None 即内嵌于数据文件）
+    test_time_percent: float
+    time_index_dir: Path | None
     dump_probs_path: Path | None = None
     train: TrainConfig | None = None
     model_kwargs: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
-        """将 `model_kwargs` 冻结为只读 `MappingProxyType`，保证配置完全不可变。"""
+        """校验训练与时间截断的组合，并将 `model_kwargs` 冻结为只读 `MappingProxyType`，保证配置完全不可变。"""
         object.__setattr__(self, "model_kwargs", MappingProxyType(dict(self.model_kwargs)))
+        if self.train is not None and self.test_time_percent != 100:
+            raise ValueError(
+                "训练报告只记录全长指标；按时间百分比评估请使用 --is_training False "
+                f"（收到 test_time_percent={self.test_time_percent}）。"
+            )
 
     @property
     def is_training(self) -> bool:
