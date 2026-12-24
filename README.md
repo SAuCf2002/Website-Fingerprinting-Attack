@@ -153,6 +153,23 @@ python -m run_configs.countmamba --is_training False -- --test_time_percent 50
 
 `--dump_probs_path <file>.npz` 可另外导出 TEST 的概率与标签。
 
+## 指标量纲与早停阈值
+
+单标签与多标签指标的量纲**不同**，日志、报告和 JSON 里都是原值：
+
+| 任务 | 主指标 | 量纲 |
+| --- | --- | --- |
+| 单标签 | `F1`（另有 Accuracy、Recall、Precision、TPR、FPR） | 小数，0–1 |
+| 多标签 | `AP@K`（另有 `P@K`），K 为标签页数 | 百分数，0–100，保留两位小数 |
+
+早停要求验证集主指标满足 `本轮 > 历史最优 + delta`，delta 以主指标自身的量纲计，因此同一
+`--early_stop_mode` 在两类任务上的严格程度不同：
+
+| `--early_stop_mode` | delta | 单标签（F1） | 多标签（AP@K） |
+| --- | --- | --- | --- |
+| `strict`（默认） | `1e-5` | 提升超过 0.001 个百分点 | 任何提升（指标步长为 0.01） |
+| `loose` | `1e-2` | 提升超过 1 个百分点 | 提升超过 0.01 个百分点 |
+
 ## 新增模型
 
 1. 新建 `model/<Name>/`，在 `__init__.py` 导出 `Model`。不得导入其他模型包或 `engine/`；
