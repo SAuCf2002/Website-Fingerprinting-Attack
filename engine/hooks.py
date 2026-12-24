@@ -99,7 +99,7 @@ class ClassificationLoss:
         `num_tabs` 与 `label_smoothing` 实例化一次。
     """
 
-    def __init__(self, num_tabs: int = 1, label_smoothing: float = 0.0) -> None:
+    def __init__(self, num_tabs: int, label_smoothing: float = 0.0) -> None:
         """初始化分类损失模块并预构建训练/评估使用的底层 PyTorch 准则。
 
         参数：

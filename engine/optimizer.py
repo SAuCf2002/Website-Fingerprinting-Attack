@@ -95,7 +95,7 @@ def get_optimizer(
     *,
     optimizer_name: str,
     learning_rate: float,
-    weight_decay: float = 0.0,
+    weight_decay: float,
 ) -> optim.Optimizer:
     """根据显式超参为任意模型构建优化器，并自动应用权重衰减豁免规则。
 
@@ -106,7 +106,7 @@ def get_optimizer(
         model (torch.nn.Module): 待训练的 PyTorch 模型实例。
         optimizer_name (str): 优化器名称，支持 `'AdamW'`、`'Adam'`、`'RAdam'`、`'Adamax'`、`'RMSprop'`。
         learning_rate (float): 初始学习率，必须 > 0。
-        weight_decay (float): 常规参数的权重衰减系数，默认 `0.0`（必须 >= 0）。
+        weight_decay (float): 常规参数的权重衰减系数（必须 >= 0）。
 
     返回：
         torch.optim.Optimizer: 配置好 `decay` / `no_decay` 参数组的优化器实例。

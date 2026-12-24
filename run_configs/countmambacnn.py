@@ -1,7 +1,9 @@
 """CountMambaCNN（ATOM18）扁平批量启动脚本。
 
-遵循 ADR-0002：仅声明 CountMambaCNN 专属基础参数与预设数据集套件，并委托
-`run_configs.launcher` 顺序调用根目录统一入口 `run.py`。
+遵循 ADR-0002：仅声明 CountMambaCNN 专属基础参数与预设数据集套件，并由 `run_configs.launcher`
+顺序调用根目录统一入口 `run.py`。
+
+在仓库根目录运行 `python -m run_configs.countmambacnn --suite standard [--dry-run] [-- --seed 0]`。
 
 默认开启训练期随机时间前缀，数据集须带逐包信息：有防御的 ATOM18 数据集内嵌，无防御的须追加
 `-- --time_index_dir <独立索引目录>`（自带逐包信息的数据集会忽略它，整套可一次运行）。
@@ -10,9 +12,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
-
-from run_configs.launcher import CommandRunner, ModelLaunchSpec, ParamValue, run_model_launcher
+from run_configs.launcher import COUNT_DEFENSES, ModelLaunchSpec, ParamValue, dataset_ids
 
 # 与 experiments/CountMambaCNN_ATOM18/configs/default.json 对齐的专属训练配置
 # 手动扫参时，可直接将任意值改为列表（例如 "learning_rate": ["0.0001", "0.0002"]）。
@@ -34,15 +34,7 @@ COUNTMAMBACNN_BASE_ARGS: dict[str, ParamValue] = {
     "redirect_output_to_checkpoint": "True",
 }
 
-STANDARD_DATASETS: tuple[str, ...] = (
-    "CountMambaCNN_ATOM18_DF_Undefended",
-    "CountMambaCNN_ATOM18_DF_RB",
-    "CountMambaCNN_ATOM18_DF_BD",
-    "CountMambaCNN_ATOM18_DF_BWR",
-    "CountMambaCNN_ATOM18_DF_WTFPAD",
-    "CountMambaCNN_ATOM18_DF_RegulaTor",
-    "CountMambaCNN_ATOM18_DF_LAD",
-)
+STANDARD_DATASETS = dataset_ids("CountMambaCNN_ATOM18_DF", COUNT_DEFENSES)
 
 COUNTMAMBACNN_LAUNCH_SPEC = ModelLaunchSpec(
     name="CountMambaCNN",
@@ -53,25 +45,7 @@ COUNTMAMBACNN_LAUNCH_SPEC = ModelLaunchSpec(
     default_description="countmambacnn_atom18",
 )
 
-
-def main(
-    argv: Sequence[str] | None = None,
-    *,
-    runner: CommandRunner | None = None,
-) -> int:
-    """顺序执行或演练（`--dry-run`）CountMambaCNN 批量训练/评估任务。
-
-    使用时机：
-        在仓库根目录运行 `python -m run_configs.countmambacnn --suite standard [--dry-run] [-- --seed 0]`。
-
-    参数：
-        argv (Sequence[str] | None): 可选命令行参数列表；为 None 时从 `sys.argv[1:]` 读取。
-        runner (CommandRunner | None): 可选命令执行器适配器（供测试注入）；默认使用子进程调用。
-
-    返回：
-        int: 进程退出码，`0` 表示全部任务成功完成。
-    """
-    return run_model_launcher(COUNTMAMBACNN_LAUNCH_SPEC, argv, runner=runner)
+main = COUNTMAMBACNN_LAUNCH_SPEC.main
 
 
 if __name__ == "__main__":

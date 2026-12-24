@@ -92,7 +92,7 @@ def test_get_optimizer_weight_decay_exclusions_and_generic_model_support():
     } == no_decay_ids
 
     with pytest.raises(ValueError):
-        get_optimizer(model, optimizer_name="UnknownOpt", learning_rate=1e-3)
+        get_optimizer(model, optimizer_name="UnknownOpt", learning_rate=1e-3, weight_decay=0.0)
 
 
 def test_early_stopping_tracks_improvement_and_patience():
@@ -123,6 +123,7 @@ def test_lr_scheduler_cosine_constant_and_validation():
         train_epochs=10,
         learning_rate=1e-3,
         warmup_epoch=2,
+        skip_warmup=False,
     )
     sched.step(opt, 1)
     assert opt.param_groups[0]["lr"] == pytest.approx(0.55e-3)
@@ -132,7 +133,7 @@ def test_lr_scheduler_cosine_constant_and_validation():
     assert opt.param_groups[0]["lr"] >= 1e-5
     assert opt.param_groups[0]["lr"] < 1e-3
 
-    const_sched = LearningRateScheduler(lradj="constant", train_epochs=5, learning_rate=2e-3)
+    const_sched = LearningRateScheduler(lradj="constant", train_epochs=5, learning_rate=2e-3, warmup_epoch=0, skip_warmup=False)
     const_sched.step(opt, 3)
     assert opt.param_groups[0]["lr"] == pytest.approx(2e-3)
 
@@ -147,7 +148,7 @@ def test_lr_scheduler_cosine_constant_and_validation():
     assert opt.param_groups[0]["lr"] == pytest.approx(1e-3)
 
     with pytest.raises(ValueError):
-        LearningRateScheduler(lradj="custom", train_epochs=10, learning_rate=1e-3)
+        LearningRateScheduler(lradj="custom", train_epochs=10, learning_rate=1e-3, warmup_epoch=0, skip_warmup=False)
 
 
 def test_str2bool_parses_truthy_falsy_and_rejects_invalid():

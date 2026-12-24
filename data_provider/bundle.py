@@ -9,55 +9,24 @@ import os
 import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Protocol, cast
 
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
 from data_provider.dataset import (
+    HOLMES_TAF_LAYOUT,
+    MTAF_LAYOUT,
     DatasetMetadata,
     FeatureDataset,
-    HolmesTAFDataset,
+    TensorLayout,
     normalize_split_flag,
 )
 from data_provider.time_prefix import FULL_LENGTH, TimeSelection
 
-
-class FeatureDatasetProtocol(Protocol):
-    """只读特征数据集协议：约束 `DATASET_REGISTRY` 中所有适配器的最小接缝。
-
-    使用时机：
-        为 `DATASET_REGISTRY` 与 `FeatureDataBundle` 提供静态类型约束，
-        确保后续新增适配器（如 `HolmesTAF`）满足统一构造、元数据读取与句柄释放契约。
-    """
-
-    def __init__(
-        self,
-        root_path: str | os.PathLike[str],
-        flag: str = "TRAIN",
-        max_samples: int | float | None = None,
-        *,
-        time_selection: TimeSelection,
-        time_index_dir: str | os.PathLike[str] | None,
-    ) -> None: ...
-
-    @property
-    def source_files(self) -> tuple[Path, ...]: ...
-
-    @property
-    def metadata(self) -> DatasetMetadata: ...
-
-    def __len__(self) -> int: ...
-
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
-
-    def close(self) -> None: ...
-
-
 # 按张量布局注册的只读数据集表（单一事实来源，供 CLI `--data` 与 `FeatureDataBundle` 共享，模型无关）
-DATASET_REGISTRY: dict[str, type[FeatureDatasetProtocol]] = {
-    "MTAF": FeatureDataset,
-    "HolmesTAF": HolmesTAFDataset,
+DATASET_REGISTRY: dict[str, TensorLayout] = {
+    "MTAF": MTAF_LAYOUT,
+    "HolmesTAF": HOLMES_TAF_LAYOUT,
 }
 
 
@@ -122,8 +91,8 @@ class FeatureDataBundle:
         num_workers: int,
         pin_memory: bool,
         include_train: bool,
-        shuffle_val: bool = False,
-        val_max_samples: int | float | None = None,
+        shuffle_val: bool,
+        val_max_samples: int | float | None,
         train_time_selection: TimeSelection,
         test_time_selection: TimeSelection,
         time_index_dir: str | os.PathLike[str] | None,
@@ -138,7 +107,7 @@ class FeatureDataBundle:
             num_workers (int): DataLoader 子进程数。
             pin_memory (bool): 是否启用页锁定内存以加速主机到 GPU 传输。
             include_train (bool): 是否打开训练与验证划分；False 表示纯评估模式。
-            shuffle_val (bool): 验证集是否打乱样本，默认 False。
+            shuffle_val (bool): 验证集是否打乱样本。
             val_max_samples (int | float | None): 仅作用于验证集的可选只读样本数上限。
             train_time_selection (TimeSelection): 仅作用于训练批次的时间前缀（ADR-0005）；VALID
                 与评估准备用的 TRAIN 始终全长。纯评估模式不使用。
@@ -151,27 +120,27 @@ class FeatureDataBundle:
         """
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
-        dataset_cls = DATASET_REGISTRY.get(data_type)
-        if dataset_cls is None:
+        layout = DATASET_REGISTRY.get(data_type)
+        if layout is None:
             raise ValueError(
                 f"Unsupported data_type {data_type!r}; available: {sorted(DATASET_REGISTRY)}."
             )
 
         self._root_path = root_path
-        self._dataset_cls = dataset_cls
+        self._layout = layout
         self._batch_size = batch_size
         self._num_workers = num_workers
         self._pin_memory = pin_memory
         self._train_time_selection = train_time_selection
         self._time_index_dir = time_index_dir
 
-        self._train_dataset: FeatureDatasetProtocol | None = None
+        self._train_dataset: FeatureDataset | None = None
         self._train_loader: DataLoader | None = None
-        self._eval_train_dataset: FeatureDatasetProtocol | None = None
+        self._eval_train_dataset: FeatureDataset | None = None
         self._eval_train_loader: DataLoader | None = None
-        self._val_dataset: FeatureDatasetProtocol | None = None
+        self._val_dataset: FeatureDataset | None = None
         self._val_loader: DataLoader | None = None
-        self._test_dataset: FeatureDatasetProtocol | None = None
+        self._test_dataset: FeatureDataset | None = None
         self._test_loader: DataLoader
 
         try:
@@ -217,7 +186,7 @@ class FeatureDataBundle:
         drop_last: bool,
         time_selection: TimeSelection,
         max_samples: int | float | None = None,
-    ) -> tuple[FeatureDatasetProtocol, DataLoader]:
+    ) -> tuple[FeatureDataset, DataLoader]:
         """按显式策略打开单个只读划分并构造对应 PyTorch DataLoader。
 
         使用时机：
@@ -231,13 +200,14 @@ class FeatureDataBundle:
             max_samples (int | float | None): 可选只读样本数上限。
 
         返回：
-            tuple[FeatureDatasetProtocol, DataLoader]: `(dataset, dataloader)` 二元组。
+            tuple[FeatureDataset, DataLoader]: `(dataset, dataloader)` 二元组。
         """
         normalized_flag = normalize_split_flag(flag)
-        dataset = self._dataset_cls(
+        dataset = FeatureDataset(
             root_path=self._root_path,
             flag=normalized_flag,
             max_samples=max_samples,
+            layout=self._layout,
             time_selection=time_selection,
             time_index_dir=self._time_index_dir,
         )
@@ -246,7 +216,7 @@ class FeatureDataBundle:
 
     def _build_loader(
         self,
-        dataset: FeatureDatasetProtocol,
+        dataset: FeatureDataset,
         *,
         shuffle: bool,
         drop_last: bool,
@@ -254,7 +224,7 @@ class FeatureDataBundle:
         """为已打开的数据集实例按显式策略构造 PyTorch DataLoader。"""
         # 直接使用 PyTorch 默认 collate_fn 堆叠 `(feature, label, padding_mask)` 三元组
         return DataLoader(
-            cast(Dataset, dataset),
+            dataset,
             batch_size=self._batch_size,
             shuffle=shuffle,
             num_workers=self._num_workers,

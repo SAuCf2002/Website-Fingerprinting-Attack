@@ -10,10 +10,18 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import fields
 from pathlib import Path
 
 from data_provider import DATASET_REGISTRY
-from engine import SUPPORTED_OPTIMIZERS, Engine, EngineConfig, TrainConfig
+from engine import (
+    EARLY_STOP_DELTAS,
+    SUPPORTED_LRADJ,
+    SUPPORTED_OPTIMIZERS,
+    Engine,
+    EngineConfig,
+    TrainConfig,
+)
 from model import REGISTERED_MODELS
 from util.cli import format_model_arg_tags, parse_model_args, str2bool
 from util.metrics import EvalMetrics
@@ -115,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=SUPPORTED_OPTIMIZERS,
         help="优化器类型",
     )
-    parser.add_argument("--lradj", type=str, default="constant", choices=("cosine", "constant"), help="学习率调度策略")
+    parser.add_argument("--lradj", type=str, default="constant", choices=SUPPORTED_LRADJ, help="学习率调度策略")
     parser.add_argument("--warmup_epoch", type=int, default=0, help="余弦退火前的线性预热轮数")
     parser.add_argument("--skip_warmup", type=str2bool, default=False, help="微调时是否跳过预热")
     parser.add_argument("--patience", type=int, default=50, help="早停容忍轮数")
@@ -123,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--early_stop_mode",
         type=str,
         default="strict",
-        choices=("strict", "loose"),
+        choices=tuple(EARLY_STOP_DELTAS),
         help="早停最小提升阈值模式（strict=1e-5, loose=1e-2）",
     )
     parser.add_argument("--label_smoothing", type=float, default=0.0, help="训练期标签平滑系数")
@@ -189,26 +197,9 @@ def _build_engine_config(
     resolved_model_kwargs = (
         parse_model_args(args.model_arg) if model_kwargs is None else model_kwargs
     )
+    # TrainConfig 字段名与 CLI 参数名一一对应，新增训练超参只需改 parser 与 TrainConfig
     train_config = (
-        TrainConfig(
-            train_epochs=args.train_epochs,
-            learning_rate=args.learning_rate,
-            weight_decay=args.weight_decay,
-            optimizer=args.optimizer,
-            lradj=args.lradj,
-            warmup_epoch=args.warmup_epoch,
-            skip_warmup=args.skip_warmup,
-            patience=args.patience,
-            early_stop_mode=args.early_stop_mode,
-            label_smoothing=args.label_smoothing,
-            gradient_accumulation_steps=args.gradient_accumulation_steps,
-            grad_clip_norm=args.grad_clip_norm,
-            shuffle_val=args.shuffle_val,
-            max_samples=args.max_samples,
-            prefix_sampling=args.prefix_sampling,
-            min_prefix_len=args.min_prefix_len,
-            train_time_prefix=args.train_time_prefix,
-        )
+        TrainConfig(**{f.name: getattr(args, f.name) for f in fields(TrainConfig)})
         if args.is_training
         else None
     )

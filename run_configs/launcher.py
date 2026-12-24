@@ -1,11 +1,12 @@
 """扁平模型批量启动器共享深模块：统一封装套件选择、代码内列表扫参、参数透传与命令执行。
 
-遵循 ADR-0002：各 `run_configs/<model>.py` 仅声明模型专属 `ModelLaunchSpec` 并委托本模块
-调用根目录 `run.py`，不生成中间脚本、不硬编码宿主机绝对路径。
+遵循 ADR-0002：各 `run_configs/<model>.py` 仅声明模型专属 `ModelLaunchSpec`，以其 `main` 作为
+入口，由本模块调用根目录 `run.py`，不生成中间脚本、不硬编码宿主机绝对路径。
 """
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import shlex
 import subprocess
@@ -22,6 +23,41 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 ParamValue: TypeAlias = str | Sequence[str]
 CommandRunner: TypeAlias = Callable[[list[str], Path], object]
+
+# 各模型套件共用的数据集名称片段（顺序即执行顺序）
+SEQUENCE_DEFENSES: tuple[str, ...] = (
+    "Undefended",
+    "Undefended_Open",
+    "RB",
+    "BD",
+    "BWR",
+    "FRONT",
+    "WTFPAD",
+    "RegulaTor",
+    "Tamaraw",
+)
+COUNT_DEFENSES: tuple[str, ...] = ("Undefended", "RB", "BD", "BWR", "WTFPAD", "RegulaTor", "LAD")
+MULTITAB_SCENARIOS: tuple[str, ...] = tuple(
+    f"{world}_{tabs}tab" for world in ("closed", "open") for tabs in range(2, 6)
+)
+
+
+def dataset_ids(prefix: str, names: Sequence[str], suffix: str = "") -> tuple[str, ...]:
+    """生成套件的 `dataset_id` 序列。
+
+    使用时机：
+        各 `run_configs/<model>.py` 声明套件时调用。
+
+    参数：
+        prefix (str): 名称前缀（如 `'DF_ARES'`），与名称片段以 `_` 连接。
+        names (Sequence[str]): 防御名或多标签场景名序列。
+        suffix (str): 可选特征后缀（如 `'Direction5000'`）；空串表示不追加。
+
+    返回：
+        tuple[str, ...]: 按 `names` 顺序排列的 `dataset_id`。
+    """
+    tail = f"_{suffix}" if suffix else ""
+    return tuple(f"{prefix}_{name}{tail}" for name in names)
 
 
 @dataclass(frozen=True)
@@ -61,8 +97,8 @@ class ModelLaunchSpec:
     """单个模型的声明式批量启动规格。
 
     使用时机：
-        每个 `run_configs/<model>.py` 在模块顶层构造一个不可变实例，交给
-        `run_model_launcher` 驱动批量训练或评估。
+        每个 `run_configs/<model>.py` 在模块顶层构造一个不可变实例，以 `main` 方法
+        驱动批量训练或评估。
 
     参数：
         name (str): 模型展示名称（用于 CLI 帮助说明，例如 `'DF'`）。
@@ -98,6 +134,26 @@ class ModelLaunchSpec:
                 f"ModelLaunchSpec({self.name!r}): first stage {self.stages[0].name!r} "
                 "cannot set chain_from_previous=True."
             )
+
+    def main(
+        self,
+        argv: Sequence[str] | None = None,
+        *,
+        runner: CommandRunner | None = None,
+    ) -> int:
+        """启动脚本入口：顺序执行或演练（`--dry-run`）本规格的批量任务。
+
+        使用时机：
+            各 `run_configs/<model>.py` 以 `main = <SPEC>.main` 暴露，供 `python -m` 与测试调用。
+
+        参数：
+            argv (Sequence[str] | None): 同 `run_model_launcher`。
+            runner (CommandRunner | None): 同 `run_model_launcher`。
+
+        返回：
+            int: 进程退出码，`0` 表示全部任务成功完成。
+        """
+        return run_model_launcher(self, argv, runner=runner)
 
 
 def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
@@ -295,7 +351,7 @@ def run_model_launcher(
     """按模型启动规格解析 CLI、展开代码内列表扫参并顺序执行（或 `--dry-run` 演练）任务。
 
     使用时机：
-        各 `run_configs/<model>.py` 的 `main()` 直接委托本函数；单元测试可通过注入
+        `ModelLaunchSpec.main` 委托本函数；单元测试可通过注入
         `runner` 拦截实际发出的命令行而无需拉起真实子进程。
 
     参数：
@@ -366,7 +422,8 @@ def run_model_launcher(
                     desc = f"{base_desc}_{suffix}" if suffix else base_desc
                     chains = stage.chain_from_previous
 
-                stage_kwargs: dict = dict(
+                build_argv = functools.partial(
+                    _build_run_argv,
                     base_params=stage_params,
                     model_args=stage_model_args,
                     dataset_id=dataset_id,
@@ -378,11 +435,11 @@ def run_model_launcher(
                     output_root=args.output_root,
                     extra_run_argv=extra_run_argv,
                 )
-                run_argv = _build_run_argv(**stage_kwargs)
+                run_argv = build_argv()
                 # 是否训练以最终命令为准（`--` 透传可覆盖启动器参数）；纯评估时各阶段读自己的权重
                 if chains and prev_stage_argv is not None and _is_training_argv(run_argv):
                     chained_ckpt = str(_derive_stage_checkpoint_path(prev_stage_argv))
-                    run_argv = _build_run_argv(**stage_kwargs, pretrained_model=chained_ckpt)
+                    run_argv = build_argv(pretrained_model=chained_ckpt)
                 prev_stage_argv = run_argv
                 cmd = [sys.executable, run_script, *run_argv]
                 cmd_str = " ".join(shlex.quote(part) for part in cmd)

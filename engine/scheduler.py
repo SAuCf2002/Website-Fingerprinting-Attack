@@ -5,7 +5,7 @@ import math
 
 import torch
 
-_VALID_LRADJ = ("cosine", "constant")
+SUPPORTED_LRADJ: tuple[str, ...] = ("cosine", "constant")
 
 
 class EarlyStopping:
@@ -18,7 +18,7 @@ class EarlyStopping:
 
     def __init__(
         self,
-        patience: int = 10,
+        patience: int,
         delta: float = 0.0,
         metric_name: str = "metric",
         best_score: float | None = None,
@@ -27,7 +27,7 @@ class EarlyStopping:
         """初始化早停监控器。
 
         参数：
-            patience (int): 允许验证指标连续无提升的最大轮数，必须 >= 1，默认 10。
+            patience (int): 允许验证指标连续无提升的最大轮数，必须 >= 1。
             delta (float): 判定为“有效提升”的最小增量阈值，默认 0.0。
             metric_name (str): 监控指标名称（仅用于日志打印，如 `'F1'` 或 `'AP@2'`）。
             best_score (float | None): 可选的初始最佳分数（续训时传入加载权重当场在验证集上的分数）。
@@ -83,7 +83,6 @@ class LearningRateScheduler:
 
     使用时机：
         训练开始前实例化，并在每个 epoch 开始时调用 `scheduler.step(optimizer, epoch)`（1-indexed）。
-        若参数组携带分层学习率 `lr_scale`，更新时会自动按 `base_lr * lr_scale` 缩放。
     """
 
     def __init__(
@@ -91,8 +90,8 @@ class LearningRateScheduler:
         lradj: str,
         train_epochs: int,
         learning_rate: float,
-        warmup_epoch: int = 0,
-        skip_warmup: bool = False,
+        warmup_epoch: int,
+        skip_warmup: bool,
     ) -> None:
         """初始化调度器并预计算全部 `1..train_epochs` 的基础学习率表。
 
@@ -100,14 +99,14 @@ class LearningRateScheduler:
             lradj (str): 调度策略，仅允许 `'cosine'`（带可选线性预热的余弦退火）或 `'constant'`（恒定学习率）。
             train_epochs (int): 总训练轮数，必须 >= 1。
             learning_rate (float): 峰值/初始基础学习率，必须 > 0。
-            warmup_epoch (int): 线性预热轮数，必须 >= 0，默认 0（仅对 `'cosine'` 生效）。
-            skip_warmup (bool): 是否跳过预热（如加载外部预训练权重微调时传 True），默认 False。
+            warmup_epoch (int): 线性预热轮数，必须 >= 0（仅对 `'cosine'` 生效）。
+            skip_warmup (bool): 是否跳过预热（如加载外部预训练权重微调时传 True）。
 
         返回：
             None: 若 `lradj` 非法或数值参数不合法，抛出 `ValueError`。
         """
-        if lradj not in _VALID_LRADJ:
-            raise ValueError(f"Unsupported lradj {lradj!r}; expected one of {_VALID_LRADJ}.")
+        if lradj not in SUPPORTED_LRADJ:
+            raise ValueError(f"Unsupported lradj {lradj!r}; expected one of {SUPPORTED_LRADJ}.")
         if train_epochs < 1:
             raise ValueError(f"train_epochs must be >= 1, got {train_epochs}.")
         if learning_rate <= 0:
@@ -169,14 +168,13 @@ class LearningRateScheduler:
             epoch (int): 1-indexed 轮次编号（超出 `1..train_epochs` 时静默忽略）。
 
         返回：
-            None: 原地更新每个 `param_group['lr'] = base_lr * param_group.get('lr_scale', 1.0)`。
+            None: 原地把每个 `param_group['lr']` 设为该轮基础学习率。
         """
         if epoch not in self.lr_adjust:
             return
         base_lr = self.lr_adjust[epoch]
         for param_group in optimizer.param_groups:
-            lr_scale = param_group.get("lr_scale", 1.0)
-            param_group["lr"] = base_lr * lr_scale
+            param_group["lr"] = base_lr
 
         if self.lradj == "cosine" and epoch <= self.warmup_epoch:
             print(f"[Optimizer] Warmup {epoch}/{self.warmup_epoch} base_lr={base_lr:.6f}")

@@ -104,6 +104,7 @@ def test_feature_data_bundle_training_mode_and_prepare_batch(tmp_path: Path) -> 
         num_workers=0,
         pin_memory=False,
         include_train=True,
+        shuffle_val=False,
         train_time_selection=FULL_LENGTH,
         test_time_selection=FULL_LENGTH,
         time_index_dir=None,
@@ -143,6 +144,8 @@ def test_feature_data_bundle_eval_only_and_lazy_eval_train_loader(tmp_path: Path
         num_workers=0,
         pin_memory=False,
         include_train=False,
+        shuffle_val=False,
+        val_max_samples=None,
         train_time_selection=FULL_LENGTH,
         test_time_selection=FULL_LENGTH,
         time_index_dir=None,
@@ -176,6 +179,8 @@ def test_feature_data_bundle_closes_opened_handles_on_partial_init_failure(tmp_p
             num_workers=0,
             pin_memory=False,
             include_train=True,
+            shuffle_val=False,
+            val_max_samples=None,
             train_time_selection=FULL_LENGTH,
             test_time_selection=FULL_LENGTH,
             time_index_dir=None,
@@ -263,6 +268,8 @@ def test_nd_layout_adapters_metadata_mask_eval_train_loader_and_build_model_inje
         num_workers=0,
         pin_memory=False,
         include_train=False,
+        shuffle_val=False,
+        val_max_samples=None,
         train_time_selection=FULL_LENGTH,
         test_time_selection=FULL_LENGTH,
         time_index_dir=None,
@@ -306,7 +313,13 @@ def test_nd_layout_dimension_mismatch_and_invalid_last_indexs_fail_fast(tmp_path
     _write_h5_split(h5_3d, X_3d, y, np.full(3, 11))
 
     with pytest.raises(ValueError, match="4D"):
-        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TRAIN", time_selection=FULL_LENGTH, time_index_dir=None)
+        FeatureDataset(
+            root_path=tmp_path,
+            flag="TRAIN",
+            layout=DATASET_REGISTRY["HolmesTAF"],
+            time_selection=FULL_LENGTH,
+            time_index_dir=None,
+        )
     # 句柄已正确关闭，删除文件不会在 Windows 下触发 PermissionError
     h5_3d.unlink()
 
@@ -315,7 +328,13 @@ def test_nd_layout_dimension_mismatch_and_invalid_last_indexs_fail_fast(tmp_path
     h5_bad = tmp_path / "TEST.h5"
     _write_h5_split(h5_bad, X_4d, y, last_indexs=np.array([0, 10, 5], dtype=np.int64))
     with pytest.raises(ValueError, match="last_indexs"):
-        DATASET_REGISTRY["HolmesTAF"](root_path=tmp_path, flag="TEST", time_selection=FULL_LENGTH, time_index_dir=None)
+        FeatureDataset(
+            root_path=tmp_path,
+            flag="TEST",
+            layout=DATASET_REGISTRY["HolmesTAF"],
+            time_selection=FULL_LENGTH,
+            time_index_dir=None,
+        )
     h5_bad.unlink()
 
 
@@ -333,6 +352,8 @@ def test_eval_train_loader_keeps_tail_batch_in_training_mode(tmp_path: Path) -> 
         num_workers=0,
         pin_memory=False,
         include_train=True,
+        shuffle_val=False,
+        val_max_samples=None,
         train_time_selection=FULL_LENGTH,
         test_time_selection=FULL_LENGTH,
         time_index_dir=None,

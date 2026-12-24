@@ -65,8 +65,8 @@ def compute_masked_prefix_loss(
     labels: torch.Tensor,
     valid_mask: torch.Tensor,
     *,
-    num_samples: int = 50,
-    num_tabs: int = 1,
+    num_samples: int,
+    num_tabs: int,
     label_smoothing: float = 0.0,
 ) -> torch.Tensor:
     """在 3D 序列 logits 上基于有效掩码按样本无放回采样至多 K 个位置并计算均值分类损失。
@@ -82,8 +82,8 @@ def compute_masked_prefix_loss(
         labels (torch.Tensor): 真实标签；单标签为 `(B,)` 或 `(B, 1)` 类别索引，
             多标签（`num_tabs > 1`）为 `(B, C)` 二值矩阵。
         valid_mask (torch.Tensor): 输出级布尔有效掩码，形状 `(B, L_out)`，有效位置为 `True`。
-        num_samples (int): 每个样本最多无放回采样的有效位置数 `K`，必须 `>= 1`，默认 `50`。
-        num_tabs (int): 标签页数量；`1` 表示单标签多分类，`> 1` 表示多标签分类，默认 `1`。
+        num_samples (int): 每个样本最多无放回采样的有效位置数 `K`，必须 `>= 1`。
+        num_tabs (int): 标签页数量；`1` 表示单标签多分类，`> 1` 表示多标签分类。
         label_smoothing (float): 标签平滑系数，范围 `[0.0, 1.0)`，默认 `0.0`。
 
     返回：
