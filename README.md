@@ -33,12 +33,21 @@ run.py ──> EngineConfig ──> Engine
 
 ## 依赖
 
-仓库没有 `requirements.txt`，`pyproject.toml` 也只有工具配置，请自行安装：
+[requirements.txt](requirements.txt) 固定了验收环境（Python 3.11.15、CUDA 12.8）的直接依赖版本；
+`pyproject.toml` 只有工具配置。
 
-- Python 3.11 及以上
-- `torch`、`numpy`、`h5py`
+- 运行：`torch`、`numpy`、`h5py`
 - CountMamba、CountMambaCNN 另需 `mamba_ssm` 与 `triton`（仅在构造这两个模型时导入，需要 CUDA）
 - 开发检查：`pytest`、`ruff`、`mypy`
+
+`mamba_ssm` 编译时需要已装好的 `torch`，因此先单独安装 `torch`：
+
+```bash
+pip install torch==2.10.0+cu128 --extra-index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements.txt
+```
+
+不用这两个 CountMamba 系模型时，可去掉 `requirements.txt` 中的 `triton` 与 `mamba_ssm` 两行。
 
 以下命令均在仓库根目录执行。
 

@@ -1,0 +1,16 @@
+# 验收环境（2026-12-24 读取）的直接依赖版本：Linux、Python 3.11.15、CUDA 12.8、RTX 4090。
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+torch==2.10.0+cu128
+numpy==2.4.6
+h5py==3.16.0
+
+# 仅 CountMamba、CountMambaCNN 需要（需要 CUDA 工具链编译，应在 torch 装好后再装）
+triton==3.6.0
+# 版本号 2.3.2.post1，验收环境从源码仓库的该提交安装
+mamba_ssm @ git+https://github.com/state-spaces/mamba.git@b3cae1baee273b6617b9b1dffa52c75703b4ced0
+
+# 开发检查
+pytest==9.2.0
+ruff==0.17.8
+mypy==2.5.0
