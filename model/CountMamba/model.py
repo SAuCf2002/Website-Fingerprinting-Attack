@@ -300,17 +300,7 @@ class Model(nn.Module):
 
     @staticmethod
     def _init_layer(module: nn.Module) -> None:
-        """对线性层执行 Xavier 均匀初始化，对 LayerNorm 执行 1/0 初始化。
-
-        使用时机：
-            由 `_init_weights` 通过 `self.apply(...)` 遍历全部子模块调用。
-
-        参数：
-            module (nn.Module): 待初始化的单个子模块。
-
-        返回：
-            None
-        """
+        """线性层做 Xavier 均匀初始化，LayerNorm 做 1/0 初始化。"""
         if isinstance(module, nn.Linear):
             nn.init.xavier_uniform_(module.weight)
             if module.bias is not None:
@@ -520,7 +510,7 @@ class Model(nn.Module):
         """整条序列的单标签流式评测封装（自动重置缓存并前推整条序列）。
 
         使用时机：
-            离线评测早期预测曲线（如 `incremental_inference.py`）时调用；
+            离线评测早期预测曲线时调用；
             接口与 `CountMambaCNN.stream_forward()` 保持一致。
 
         参数：

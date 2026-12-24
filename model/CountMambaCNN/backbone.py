@@ -14,17 +14,7 @@ import torch.nn.functional as F
 
 
 def _import_mamba3_ops() -> tuple[Any, Any]:
-    """延迟导入 Mamba3 SISO 所需的 `RMSNormGated` 与 `mamba3_siso_combined`。
-
-    使用时机：
-        仅在真正实例化或前向调用 `Mamba3` 时触发，避免阻塞无 GPU 环境导入。
-
-    参数：
-        无
-
-    返回：
-        tuple[Any, Any]: `(RMSNormGated, mamba3_siso_combined)` 二元组。
-    """
+    """延迟导入 Mamba3 的 `(RMSNormGated, mamba3_siso_combined)`，避免阻塞无 GPU 环境导入。"""
     try:
         from mamba_ssm.ops.triton.layernorm_gated import RMSNorm as RMSNormGated
         from mamba_ssm.ops.triton.mamba3.mamba3_siso_combined import mamba3_siso_combined
@@ -210,19 +200,7 @@ class Mamba3(nn.Module):
         z: torch.Tensor,
         target_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """展平多头输出，按需应用门控 RMSNorm，并投影回 `d_model`。
-
-        使用时机：
-            内部辅助方法，由 `forward()` 与 `step()` 共用。
-
-        参数：
-            y (torch.Tensor): SISO 核输出 `(B, L, nheads, headdim)`。
-            z (torch.Tensor): 门控张量 `(B, L, nheads, headdim)`。
-            target_dtype (torch.dtype): 投影前目标数据类型。
-
-        返回：
-            tuple[torch.Tensor, torch.Tensor]: `(out, ssm_y)` 二元组。
-        """
+        """展平多头输出，按需做门控 RMSNorm 并投影回 `d_model`，返回 `(out, ssm_y)`。"""
         batch, length = y.shape[0], y.shape[1]
         y_flat = y.reshape(batch, length, self.d_inner)
         if self.is_outproj_norm:

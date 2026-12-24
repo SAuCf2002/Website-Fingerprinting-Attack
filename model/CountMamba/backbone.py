@@ -14,17 +14,7 @@ import torch.nn.functional as F
 
 
 def _import_mamba2_ops() -> tuple[Any, Any]:
-    """延迟导入 Mamba2 所需的 Triton `RMSNormGated` 与 `mamba_split_conv1d_scan_combined`。
-
-    使用时机：
-        仅在真正实例化或前向调用 `Mamba2Block` 时触发，避免阻塞无 GPU 环境导入。
-
-    参数：
-        无
-
-    返回：
-        tuple[Any, Any]: `(RMSNormGated, mamba_split_conv1d_scan_combined)` 二元组。
-    """
+    """延迟导入 Mamba2 的 `(RMSNormGated, mamba_split_conv1d_scan_combined)`，避免阻塞无 GPU 环境导入。"""
     try:
         from mamba_ssm.ops.triton.layernorm_gated import RMSNorm as RMSNormGated
         from mamba_ssm.ops.triton.ssd_combined import mamba_split_conv1d_scan_combined

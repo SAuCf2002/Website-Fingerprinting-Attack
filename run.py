@@ -1,7 +1,7 @@
 """Website-Fingerprinting-Attack 统一训练与评估 CLI 入口。
 
 职责：
-1. 解析精简后的模型、数据、路径、优化器、学习率与评估参数（零 `_MC`/`Mamba3*`/`MambaPrint` 残留）；
+1. 解析精简后的模型、数据、路径、优化器、学习率与评估参数；
 2. 通过 `util.paths.resolve_project_paths` 执行三级路径解析（CLI > 环境变量 > 相对默认目录）；
 3. 通过 `util.runtime` 校验设备并默认启用 CUDA GPU 加速配置（`cudnn.benchmark`、`allow_tf32`），不静默降级至 CPU；
 4. 在多种子迭代循环内管理日志重定向、内联打印排序后的参数留痕，并委托 `engine.Engine.run` 执行训练与测试。
@@ -297,7 +297,7 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
         # 只有全新训练覆盖旧日志；纯评估与续训追加写，保住此前的训练日志
         log_mode = "w" if args.is_training and not args.use_pretrained else "a"
         with workspace.capture_logs(enabled=args.redirect_output_to_checkpoint, mode=log_mode):
-            # 按 #10 架构清理约定：在日志重定向后内联打印排序后的参数键值对用于运行留痕
+            # 在日志重定向后打印按键名排序的参数键值对，用于运行留痕
             print(f"[Config] Experiment setting={workspace.setting}, seed={itr_seed}")
             for key, value in sorted(vars(args).items()):
                 print(f"  {key}: {value}")

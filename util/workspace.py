@@ -117,24 +117,7 @@ def _format_setting(
     label_smoothing: float | None = None,
     extra_tags: Sequence[str] = (),
 ) -> str:
-    """根据显式实验元信息拼装确定性的模型无关实验目录名。
-
-    使用时机：
-        内部辅助函数，由 `RunWorkspace.from_params()` 调用。
-
-    参数：
-        model (str): 模型名称（如 `'DF'`、`'STMWF'`、`'CountMambaCNN'`）。
-        dataset_id (str): 数据集标识（如 `'DF95'`、`'ATOM18'`）。
-        description (str): 实验简短描述（如 `'undefended'`、`'lad_insert20'`）。
-        weight_decay (float): 权重衰减系数。
-        itr (int): 计划总重复迭代次数。
-        itr_idx (int): 当前迭代序号（从 0 开始）。
-        label_smoothing (float | None): 可选标签平滑系数；为 None 时省略 `_ls...` 段。
-        extra_tags (Sequence[str]): 可选附加变体标签序列，空字符串会被忽略。
-
-    返回：
-        str: `{model}_{dataset_id}_{description}[_{extra_tags}][_ls{label_smoothing}]_wd{weight_decay}_it{itr}_{itr_idx}`。
-    """
+    """拼装实验目录名 `{model}_{dataset_id}_{description}[_{tags}][_ls{..}]_wd{..}_it{itr}_{idx}`。"""
     parts = [model, dataset_id, description]
     parts.extend(tag for tag in extra_tags if tag)
     if label_smoothing is not None:
@@ -163,17 +146,7 @@ def _metrics_payload(metrics: EvalMetrics) -> dict[str, Any]:
 
 
 def _get_file_size_mb(file_path: str | os.PathLike[str] | None) -> float | None:
-    """获取指定权重文件的磁盘占用大小（单位：MB）。
-
-    使用时机：
-        内部辅助函数，供报告格式化与终端打印共享。
-
-    参数：
-        file_path (str | os.PathLike[str] | None): 权重文件路径；为 None 或不存在时返回 None。
-
-    返回：
-        float | None: 文件大小（MB），或 None。
-    """
+    """返回文件大小（MB）；路径为 None 或文件不存在时返回 None。"""
     if file_path is None:
         return None
     path = Path(file_path)
@@ -227,17 +200,7 @@ def format_report(summary: RunSummary, *, timestamp: str | None = None) -> str:
 
 
 def _print_result(summary: RunSummary) -> None:
-    """在终端打印测试集评估指标、模型参数量与权重文件大小。
-
-    使用时机：
-        内部辅助函数，由 `RunWorkspace.record_result()` / `record_evaluation()` 调用。
-
-    参数：
-        summary (RunSummary): 实验汇总数据快照。
-
-    返回：
-        None
-    """
+    """在终端打印测试指标、模型参数量与权重文件大小。"""
     for line in summary.metrics.format_lines(decimals=4):
         print(f"[Result] {line}")
     print(f"[Result] Parameters: {summary.num_params}")

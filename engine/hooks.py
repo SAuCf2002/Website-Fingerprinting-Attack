@@ -246,20 +246,7 @@ class ModelHooks:
         padding_mask: torch.Tensor,
         out_len: int,
     ) -> torch.Tensor:
-        """为 3D 前缀监督解析输出级布尔有效掩码 `(B, out_len)`。
-
-        使用时机：
-            内部辅助方法，由 `compute_train_loss` 在处理声明了 `prefix_supervision_samples`
-            的 3D 序列模型输出时调用。严格遵守模型无关统一规则：若模型实现了 `output_valid_mask`
-            且返回非 `None` 掩码张量则直接采用，否则统一回退至通用 `downsample_padding_mask`。
-
-        参数：
-            padding_mask (torch.Tensor): 输入级布尔有效掩码 `(B, L_in)`。
-            out_len (int): 模型 3D 输出的时间步长度 `L_out`。
-
-        返回：
-            torch.Tensor: 与输出长度对齐的布尔有效掩码 `(B, out_len)`。
-        """
+        """解析 3D 前缀监督的输出掩码：优先用模型的 `output_valid_mask`，否则下采样 `padding_mask`。"""
         if self._output_valid_mask_fn is not None:
             resolved = self._output_valid_mask_fn(padding_mask, out_len)
             if resolved is not None:

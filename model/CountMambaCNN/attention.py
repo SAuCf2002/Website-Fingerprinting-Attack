@@ -69,18 +69,7 @@ class ChannelAttention(nn.Module):
         self.w2 = GroupedChannelMix(channels, groups)
 
     def _descriptor(self, pool: nn.Module, x: torch.Tensor) -> torch.Tensor:
-        """经自适应池化与 ReLU 汇总生成通道描述符向量。
-
-        使用时机：
-            内部辅助方法，由 `ChannelAttention.forward` 调用。
-
-        参数：
-            pool (nn.Module): 自适应平均或最大池化层。
-            x (torch.Tensor): 输入特征 `(B, C, L)`。
-
-        返回：
-            torch.Tensor: 通道描述符 `(B, C)`。
-        """
+        """经自适应池化与 ReLU 得到 `(B, C)` 通道描述符。"""
         s = pool(x)
         if self.k is not None:
             return F.relu(s).sum(dim=-1)
@@ -157,7 +146,7 @@ class PrefixAttentionState:
 
     使用时机：
         由 `PrefixOneChannelAttention.step()` 创建与更新，用于保存当前前缀的通道累加和、
-        通道最大值与已消费步数，替代无类型字典键访问。
+        通道最大值与已消费步数。
     """
 
     sum: torch.Tensor
@@ -259,20 +248,7 @@ class PrefixOneCrossChannelAttention(nn.Module):
         d_cnn: torch.Tensor,
         d_mamba: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """根据双向前缀描述符在当前时间块内计算交叉通道亲和力并执行残差融合。
-
-        使用时机：
-            内部辅助方法，由 `PrefixOneCrossChannelAttention.forward` 与 `step()` 共用。
-
-        参数：
-            x_cnn (torch.Tensor): CNN 分支片段，形状 `(B, C, T)`。
-            x_mamba (torch.Tensor): Mamba 分支片段，形状 `(B, C, T)`。
-            d_cnn (torch.Tensor): CNN 通道描述符，形状 `(B, C, T)`。
-            d_mamba (torch.Tensor): Mamba 通道描述符，形状 `(B, C, T)`。
-
-        返回：
-            tuple[torch.Tensor, torch.Tensor]: 融合后的 `(y_cnn, y_mamba)` 二元组，形状均为 `(B, C, T)`。
-        """
+        """按通道描述符计算当前时间块的交叉通道亲和力并残差融合，返回 `(y_cnn, y_mamba)`。"""
         cnn = x_cnn.transpose(1, 2)
         mamba = x_mamba.transpose(1, 2)
         affinity = d_cnn.transpose(1, 2).unsqueeze(-1) * d_mamba.transpose(1, 2).unsqueeze(-2)
