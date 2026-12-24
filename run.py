@@ -309,7 +309,9 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
             for key, value in sorted(vars(args).items()):
                 print(f"  {key}: {value}")
 
-            with Engine(config) as engine:
+            # 纯评估沿用训练时的类别数与标签页数，避免 TEST 标签分布改变模型形状或 K
+            task_shape = None if args.is_training else workspace.read_task_shape(args.pretrained_model)
+            with Engine(config, task_shape=task_shape) as engine:
                 metrics = engine.run(
                     workspace,
                     pretrained_model=args.pretrained_model,

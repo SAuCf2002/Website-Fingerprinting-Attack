@@ -9,7 +9,7 @@ import sys
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,14 @@ class RunSummary:
     train_epochs: int | None = None
     checkpoint_file: str | os.PathLike[str] | None = None
     abort_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class TaskShape:
+    """训练时的任务规模；纯评估沿用它，而不是从 TEST 标签重新推断。"""
+
+    num_class: int
+    num_tabs: int
 
 
 class _TeeStream:
@@ -216,7 +224,7 @@ class BestCheckpoint:
         早停逻辑只判断分数是否提升，存取权重一律经由本对象。
     """
 
-    def __init__(self, workspace: RunWorkspace, *, resumed: bool) -> None:
+    def __init__(self, workspace: RunWorkspace, *, resumed: bool, task_shape: TaskShape) -> None:
         """绑定工作区。
 
         参数：
@@ -229,6 +237,7 @@ class BestCheckpoint:
         self._workspace = workspace
         self._available = resumed
         self._overwritten = False
+        self._task_shape = task_shape
 
     def save(self, model: torch.nn.Module) -> None:
         """保存当前模型为最佳权重。
@@ -248,8 +257,12 @@ class BestCheckpoint:
         if not self._overwritten:
             workspace.report_path.unlink(missing_ok=True)
             workspace.state_path.unlink(missing_ok=True)
+            workspace.task_shape_path.unlink(missing_ok=True)
             self._overwritten = True
         os.replace(staging, workspace.checkpoint_path)
+        # 权重落位后再记录：中途中断最多缺记录（评估时告警），不会留下与权重不符的记录
+        if not workspace.task_shape_path.is_file():
+            workspace._write_json(workspace.task_shape_path, asdict(self._task_shape))
         self._available = True
 
     def load_state_dict(self, map_location: str | torch.device) -> OrderedDict[str, torch.Tensor]:
@@ -373,7 +386,21 @@ class RunWorkspace:
         """当前工作区汇总评估结果追加路径（`<output_dir>/result_classification.txt`）。"""
         return self.output_dir / "result_classification.txt"
 
-    def open_best_checkpoint(self, *, resumed: bool) -> BestCheckpoint:
+    @property
+    def task_shape_path(self) -> Path:
+        """当前工作区训练任务规模记录路径（`<checkpoint_dir>/task_shape.json`）。"""
+        return self.checkpoint_dir / "task_shape.json"
+
+    def read_task_shape(self, pretrained_model: str | os.PathLike[str] | None = None) -> TaskShape | None:
+        """读取待评权重旁的任务规模记录（指定外部权重时读它所在目录）；没有记录则告警并返回 None。"""
+        checkpoint = Path(pretrained_model) if pretrained_model else self.checkpoint_path
+        record = checkpoint.parent / self.task_shape_path.name
+        if not record.is_file():
+            print(f"[Warning] 没有训练任务规模记录 {record}，改从 TEST 标签推断类别数与标签页数。")
+            return None
+        return TaskShape(**json.loads(record.read_text(encoding="utf-8")))
+
+    def open_best_checkpoint(self, *, resumed: bool, task_shape: TaskShape) -> BestCheckpoint:
         """为一次训练运行开启最佳权重归属。
 
         参数：
@@ -382,7 +409,7 @@ class RunWorkspace:
         返回：
             BestCheckpoint: 本次运行专属的权重存取对象。
         """
-        return BestCheckpoint(self, resumed=resumed)
+        return BestCheckpoint(self, resumed=resumed, task_shape=task_shape)
 
     @contextmanager
     def capture_logs(self, *, enabled: bool = True, mode: str = "w") -> Iterator[Path | None]:

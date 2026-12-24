@@ -147,6 +147,7 @@ python -m run_configs.countmamba --is_training False -- --test_time_percent 50
 | `<checkpoint_root>/<实验目录>/checkpoint.pth` | 验证集最优权重 |
 | `…/test_results.txt`、`run_state.json` | 训练运行的测试报告（文本与 JSON） |
 | `…/eval_p<百分比>.json` | 纯评估记录，不改动训练报告 |
+| `…/task_shape.json` | 训练时的类别数与标签页数；纯评估据此构造模型与计算 AP@K（`--pretrained_model` 读权重同目录的记录）。没有记录时告警并从 TEST 标签推断 |
 | `…/process.txt` | 过程日志（`--redirect_output_to_checkpoint True` 时；启动器默认开启） |
 | `<output_root>/<实验目录>/result_classification.txt` | 每次训练和评估的结果追加汇总 |
 
