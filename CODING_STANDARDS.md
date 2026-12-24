@@ -20,5 +20,5 @@ Judgement-call standards enforced during implementation and `code-review` (Stand
 
 ## Documentation & Comments
 
-- **Chinese docstrings & inline comments**: Every new or refactored module, public class/method, and non-trivial function must have a Chinese docstring covering **when to use it**, **every input parameter**, and **its return value / side effects**; short private helpers (`_helper`) may use a concise one-line Chinese docstring stating their purpose. Add concise Chinese inline comments on key or non-obvious logic.
+- **Chinese docstrings & inline comments**: Every new or refactored module, public class/method, and non-trivial function has a Chinese docstring, **one line by default**. Expand only where something is non-obvious (when to use it, side effects, failure modes), and describe a parameter or return value only where its name and type do not say it. Add concise Chinese inline comments on key or non-obvious logic. Existing longer docstrings need no rewrite.
 - **Domain terminology**: Use canonical terms from `GLOSSARY.md` (`Raw Trace`, `Defended Trace`, `Traffic Defense`, `Model Feature Dataset`, `Offline Augmentation`, `CountMambaCNN`, `ATOM18`, `Exact Raw-Time Prefix Protocol`, `Key-Only Checkpoint Remapping`).

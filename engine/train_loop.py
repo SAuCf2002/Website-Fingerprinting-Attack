@@ -19,7 +19,7 @@ from engine.optimizer import get_optimizer
 from engine.prefix_supervision import sample_batch_prefixes
 from engine.scheduler import EarlyStopping, LearningRateScheduler
 from util.metrics import primary_metric_name
-from util.workspace import RunWorkspace
+from util.workspace import RunWorkspace, TaskShape
 
 
 @dataclass(frozen=True)
@@ -162,7 +162,9 @@ def run_train_loop(
         )
 
     metric_name = primary_metric_name(metadata.num_tabs)
-    best_checkpoint = workspace.open_best_checkpoint(resumed=resumed)
+    best_checkpoint = workspace.open_best_checkpoint(
+        resumed=resumed, task_shape=TaskShape(metadata.num_class, metadata.num_tabs)
+    )
     baseline: float | None = None
     if resumed:
         # 基线只认当场评出的验证分数，不读任何历史文件，保证它对应这份权重

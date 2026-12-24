@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -21,7 +22,7 @@ from engine.hooks import ModelHooks
 from engine.train_loop import TrainStats, run_train_loop
 from util.metrics import EvalMetrics, dump_probs
 from util.runtime import resolve_device
-from util.workspace import RunSummary, RunWorkspace
+from util.workspace import RunSummary, RunWorkspace, TaskShape
 
 
 class Engine:
@@ -38,6 +39,7 @@ class Engine:
         config: EngineConfig,
         *,
         model_factory: Callable[[DatasetMetadata], nn.Module] | None = None,
+        task_shape: TaskShape | None = None,
     ) -> None:
         """初始化设备、只读数据管道、模型实例与可选钩子适配器。
 
@@ -45,6 +47,7 @@ class Engine:
             config (EngineConfig): 不可变引擎配置。
             model_factory (Callable[[DatasetMetadata], nn.Module] | None): 可选模型构造回调
                 （主要用于单元测试注入自定义钩子模型；为 None 时通过模型注册表 `build_model` 构造）。
+            task_shape (TaskShape | None): 纯评估时传入训练记录的任务规模，覆盖从数据推断的值。
 
         返回：
             None
@@ -69,6 +72,16 @@ class Engine:
             prewarm_cache=config.prewarm_cache,
         )
         self.metadata: DatasetMetadata = self._data.metadata
+        if task_shape is not None:
+            if self.metadata.num_class > task_shape.num_class:
+                self._data.close()
+                raise ValueError(
+                    f"评估数据有 {self.metadata.num_class} 个类别，超过权重训练记录的 "
+                    f"{task_shape.num_class} 个类别，请检查数据集与权重是否匹配。"
+                )
+            self.metadata = replace(
+                self.metadata, num_class=task_shape.num_class, num_tabs=task_shape.num_tabs
+            )
         try:
             model = (
                 model_factory(self.metadata)

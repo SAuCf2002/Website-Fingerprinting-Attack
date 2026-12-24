@@ -3,8 +3,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from conftest import create_synthetic_dataset
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+from conftest import create_synthetic_dataset, write_h5_split
 
+import engine.config as engine_config
 import run
 
 
@@ -254,3 +259,164 @@ def test_cli_fresh_training_overwrites_previous_log(tmp_path: Path) -> None:
     log = _read_process_log(tmp_path)
     assert "stale-log-marker" not in log
     assert "is_training: True" in log
+
+
+class _LinearProbe(nn.Module):
+    """只依赖类别数的极小线性模型。"""
+
+    def __init__(self, num_class: int) -> None:
+        """按类别数构造分类头。"""
+        super().__init__()
+        self.head = nn.Linear(16, num_class)
+
+    def forward(self, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """展平输入后线性分类。"""
+        del padding_mask
+        return self.head(x.reshape(x.shape[0], -1))
+
+
+def _probe_argv(tmp_path: Path, *extra: str) -> list[str]:
+    """探针模型的 `run.py` 参数。"""
+    return [
+        "--model", "DF",
+        "--dataset_id", "ds",
+        "--data_root", str(tmp_path / "data"),
+        "--checkpoint_root", str(tmp_path / "checkpoints"),
+        "--output_root", str(tmp_path / "results"),
+        "--device", "cpu",
+        "--batch_size", "2",
+        "--train_epochs", "1",
+        *extra,
+    ]
+
+
+def _write_splits(dataset_dir: Path, train_y: np.ndarray, test_y: np.ndarray) -> None:
+    """写入 TEST 标签分布可与 TRAIN 不同的合成数据集。"""
+    dataset_dir.mkdir(parents=True)
+    for split, y in (("TRAIN", train_y), ("VALID", train_y), ("TEST", test_y)):
+        X = np.random.default_rng(0).standard_normal((len(y), 16, 1))
+        write_h5_split(dataset_dir / f"{split}.h5", X, y, last_indexs=np.full(len(y), 15))
+
+
+def _multihot(*active: tuple[int, ...]) -> np.ndarray:
+    """按每条样本的激活类别构造 4 类多标签矩阵。"""
+    y = np.zeros((len(active), 4), dtype=np.int64)
+    for row, classes in enumerate(active):
+        y[row, list(classes)] = 1
+    return y
+
+
+@pytest.fixture
+def probe_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """让模型注册表返回极小探针模型。"""
+    monkeypatch.setattr(engine_config, "get_model_class", lambda _name: _LinearProbe)
+
+
+@pytest.mark.usefixtures("probe_model")
+def test_evaluation_uses_the_tab_count_recorded_by_training(tmp_path: Path) -> None:
+    """TEST 的最大激活标签数小于 TRAIN 时，纯评估仍按训练时的 K 计算。"""
+    _write_splits(
+        tmp_path / "data" / "ds",
+        _multihot((0, 1, 2), (1, 2, 3), (0, 3), (1, 2)),
+        _multihot((0, 1), (2, 3)),
+    )
+    run.main(_probe_argv(tmp_path, "--is_training", "True"))
+
+    metrics = run.main(_probe_argv(tmp_path, "--is_training", "False"))[0]
+    assert metrics.primary_metric_name == "AP@3"
+
+
+
+@pytest.mark.usefixtures("probe_model")
+def test_evaluation_builds_the_model_with_the_recorded_class_count(tmp_path: Path) -> None:
+    """TEST 缺少编号最大的类别时，纯评估仍按训练时的类别数构造模型。"""
+    _write_splits(tmp_path / "data" / "ds", np.array([0, 1, 2, 2]), np.array([0, 1]))
+    run.main(_probe_argv(tmp_path, "--is_training", "True"))
+
+    assert run.main(_probe_argv(tmp_path, "--is_training", "False"))[0].primary_metric_name == "F1"
+
+
+@pytest.mark.usefixtures("probe_model")
+def test_evaluation_of_a_workspace_without_a_record_warns_and_infers_from_test(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """旧工作区没有记录时沿用从 TEST 推断的行为并告警。"""
+    _write_splits(
+        tmp_path / "data" / "ds",
+        _multihot((0, 1, 2), (1, 2, 3), (0, 3), (1, 2)),
+        _multihot((0, 1), (2, 3)),
+    )
+    run.main(_probe_argv(tmp_path, "--is_training", "True"))
+    next((tmp_path / "checkpoints").glob("*/task_shape.json")).unlink()
+    capsys.readouterr()
+
+    metrics = run.main(_probe_argv(tmp_path, "--is_training", "False"))[0]
+
+    assert metrics.primary_metric_name == "AP@2"
+    assert "[Warning]" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("probe_model")
+def test_external_weights_keep_the_tab_count_of_the_test_data(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """外部权重跨标签页数评估时按 TEST 的 K 计算，并打印记录与数据两边的值。"""
+    _write_splits(
+        tmp_path / "data" / "ds",
+        _multihot((0, 1, 2), (1, 2, 3), (0, 3), (1, 2)),
+        _multihot((0, 1), (2, 3)),
+    )
+    run.main(_probe_argv(tmp_path, "--is_training", "True"))
+    checkpoint = next((tmp_path / "checkpoints").glob("*/checkpoint.pth"))
+    capsys.readouterr()
+
+    metrics = run.main(
+        _probe_argv(
+            tmp_path, "--is_training", "False", "--description", "other",
+            "--pretrained_model", str(checkpoint),
+        )
+    )[0]
+
+    assert metrics.primary_metric_name == "AP@2"
+    out = capsys.readouterr().out
+    assert "num_class=4, num_tabs=3" in out
+    assert "num_class=4, num_tabs=2" in out
+
+
+@pytest.mark.usefixtures("probe_model")
+def test_evaluation_rejects_data_with_more_classes_than_recorded(tmp_path: Path) -> None:
+    """待评数据的类别超出本工作区训练记录时明确报错。"""
+    dataset_dir = tmp_path / "data" / "ds"
+    _write_splits(dataset_dir, np.array([0, 1, 1, 0]), np.array([0, 1]))
+    run.main(_probe_argv(tmp_path, "--is_training", "True"))
+    # 训练之后把 TEST 换成多出类别 2 的数据
+    write_h5_split(
+        dataset_dir / "TEST.h5", np.zeros((2, 16, 1)), np.array([0, 2]), last_indexs=np.full(2, 15)
+    )
+
+    with pytest.raises(ValueError, match="类别"):
+        run.main(_probe_argv(tmp_path, "--is_training", "False"))
+
+
+@pytest.mark.usefixtures("probe_model")
+@pytest.mark.parametrize(
+    ("switch", "mentions_rename"), [("False", False), ("True", True)], ids=["plain", "suffixed"]
+)
+def test_resume_without_weights_warns_and_trains_from_scratch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], switch: str, mentions_rename: bool
+) -> None:
+    """续训找不到权重时指明目录并告警，照常从头训练。"""
+    _write_splits(tmp_path / "data" / "ds", np.array([0, 1, 1, 0]), np.array([0, 1]))
+
+    run.main(
+        _probe_argv(
+            tmp_path, "--is_training", "True", "--use_pretrained", "True", "--prefix_sampling", switch
+        )
+    )
+
+    out = capsys.readouterr().out
+    directory = next((tmp_path / "checkpoints").iterdir())
+    warning = next(line for line in out.splitlines() if "[Warning]" in line)
+    assert str(directory) in warning
+    assert ("改名" in warning) is mentions_rename
+    assert (directory / "checkpoint.pth").is_file()

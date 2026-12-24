@@ -27,7 +27,7 @@ from util.cli import format_model_arg_tags, parse_model_args, str2bool
 from util.metrics import EvalMetrics
 from util.paths import ProjectPaths, resolve_project_paths
 from util.runtime import resolve_device, set_seed
-from util.workspace import RunWorkspace
+from util.workspace import RunWorkspace, TaskShape
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -247,6 +247,13 @@ def build_workspace(
         if extra_tags is None
         else extra_tags
     )
+    # 训练期前缀开关偏离默认值时单独成目录，避免覆盖另一种配方的权重；默认配置的目录名不变
+    parser = build_parser()
+    switch_tags = [
+        f"{name}={getattr(args, name)}"
+        for name in ("train_time_prefix", "prefix_sampling")
+        if getattr(args, name) != parser.get_default(name)
+    ]
     return RunWorkspace.from_params(
         paths,
         model=args.model,
@@ -256,7 +263,7 @@ def build_workspace(
         itr=args.itr,
         itr_idx=itr_idx,
         label_smoothing=args.label_smoothing,
-        extra_tags=resolved_tags,
+        extra_tags=[*resolved_tags, *switch_tags],
     )
 
 
@@ -302,7 +309,17 @@ def main(argv: Sequence[str] | None = None) -> list[EvalMetrics]:
             for key, value in sorted(vars(args).items()):
                 print(f"  {key}: {value}")
 
-            with Engine(config) as engine:
+            # 纯评估本工作区权重时沿用训练记录，避免 TEST 标签分布改变模型形状或 K；
+            # 外部权重可能用于跨标签页数评估，仍按 TEST 推断，记录只用于提示差异
+            record = None if args.is_training else workspace.read_task_shape(args.pretrained_model)
+            external = bool(args.pretrained_model)
+            with Engine(config, task_shape=None if external else record) as engine:
+                inferred = TaskShape(engine.metadata.num_class, engine.metadata.num_tabs)
+                if external and record is not None and record != inferred:
+                    print(
+                        f"[Warning] 外部权重的训练记录为 num_class={record.num_class}, num_tabs={record.num_tabs}，"
+                        f"按 TEST 推断的 num_class={inferred.num_class}, num_tabs={inferred.num_tabs} 评估。"
+                    )
                 metrics = engine.run(
                     workspace,
                     pretrained_model=args.pretrained_model,
