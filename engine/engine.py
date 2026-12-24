@@ -73,6 +73,12 @@ class Engine:
         )
         self.metadata: DatasetMetadata = self._data.metadata
         if task_shape is not None:
+            if self.metadata.num_class > task_shape.num_class:
+                self._data.close()
+                raise ValueError(
+                    f"评估数据有 {self.metadata.num_class} 个类别，超过权重训练记录的 "
+                    f"{task_shape.num_class} 个类别，请检查数据集与权重是否匹配。"
+                )
             self.metadata = replace(
                 self.metadata, num_class=task_shape.num_class, num_tabs=task_shape.num_tabs
             )

@@ -230,6 +230,7 @@ class BestCheckpoint:
         参数：
             workspace (RunWorkspace): 权重所在的工作区。
             resumed (bool): 为 True 时接管工作区现有权重作为本次的初始最佳。
+            task_shape (TaskShape): 随首次存出的权重记录的训练任务规模。
 
         返回：
             None
@@ -392,11 +393,12 @@ class RunWorkspace:
         return self.checkpoint_dir / "task_shape.json"
 
     def read_task_shape(self, pretrained_model: str | os.PathLike[str] | None = None) -> TaskShape | None:
-        """读取待评权重旁的任务规模记录（指定外部权重时读它所在目录）；没有记录则告警并返回 None。"""
+        """读取待评权重旁的任务规模记录（指定外部权重时读它所在目录）；没有记录返回 None，本工作区缺记录时告警。"""
         checkpoint = Path(pretrained_model) if pretrained_model else self.checkpoint_path
         record = checkpoint.parent / self.task_shape_path.name
         if not record.is_file():
-            print(f"[Warning] 没有训练任务规模记录 {record}，改从 TEST 标签推断类别数与标签页数。")
+            if not pretrained_model:
+                print(f"[Warning] 没有训练任务规模记录 {record}，改从 TEST 标签推断类别数与标签页数。")
             return None
         return TaskShape(**json.loads(record.read_text(encoding="utf-8")))
 
@@ -405,6 +407,7 @@ class RunWorkspace:
 
         参数：
             resumed (bool): 是否接管工作区现有权重（同目录续训）。
+            task_shape (TaskShape): 随首次存出的权重记录的训练任务规模。
 
         返回：
             BestCheckpoint: 本次运行专属的权重存取对象。
@@ -508,6 +511,12 @@ class RunWorkspace:
                 save_path=self.checkpoint_path,
                 loaded_path=self.checkpoint_path,
             )
+
+        if use_pretrained:
+            # 带开关后缀的目录是后来的命名，此前的权重还在不带后缀的旧目录里
+            suffixed = any(tag in self.setting for tag in ("_train_time_prefix=", "_prefix_sampling="))
+            hint = "；此前训练的权重若在不带开关后缀的旧目录里，需先改名为本目录再续训" if suffixed else ""
+            print(f"[Warning] 续训找不到权重 {self.checkpoint_path}，改为从头训练{hint}。")
 
         return CheckpointResolution(
             state_dict=None,
@@ -614,8 +623,10 @@ class RunWorkspace:
         return record_path
 
     def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
-        """以统一格式写出 UTF-8 JSON。"""
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        """以统一格式写出 UTF-8 JSON（先写临时文件再原子替换，中断时不留半份内容）。"""
+        staging = path.with_name(path.name + ".tmp")
+        staging.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(staging, path)
 
     def _append_summary(self, text: str) -> None:
         """将报告正文追加到汇总文件。"""

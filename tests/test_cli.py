@@ -314,7 +314,7 @@ def probe_model(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("probe_model")
 def test_evaluation_uses_the_tab_count_recorded_by_training(tmp_path: Path) -> None:
-    """TEST 的最大激活标签数小于 TRAIN 时，纯评估仍按训练时的 K 计算；外部权重同样如此。"""
+    """TEST 的最大激活标签数小于 TRAIN 时，纯评估仍按训练时的 K 计算。"""
     _write_splits(
         tmp_path / "data" / "ds",
         _multihot((0, 1, 2), (1, 2, 3), (0, 3), (1, 2)),
@@ -325,14 +325,6 @@ def test_evaluation_uses_the_tab_count_recorded_by_training(tmp_path: Path) -> N
     metrics = run.main(_probe_argv(tmp_path, "--is_training", "False"))[0]
     assert metrics.primary_metric_name == "AP@3"
 
-    checkpoint = next((tmp_path / "checkpoints").glob("*/checkpoint.pth"))
-    external = run.main(
-        _probe_argv(
-            tmp_path, "--is_training", "False", "--description", "other",
-            "--pretrained_model", str(checkpoint),
-        )
-    )[0]
-    assert external.primary_metric_name == "AP@3"
 
 
 @pytest.mark.usefixtures("probe_model")
@@ -362,3 +354,69 @@ def test_evaluation_of_a_workspace_without_a_record_warns_and_infers_from_test(
 
     assert metrics.primary_metric_name == "AP@2"
     assert "[Warning]" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("probe_model")
+def test_external_weights_keep_the_tab_count_of_the_test_data(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """外部权重跨标签页数评估时按 TEST 的 K 计算，并打印记录与数据两边的值。"""
+    _write_splits(
+        tmp_path / "data" / "ds",
+        _multihot((0, 1, 2), (1, 2, 3), (0, 3), (1, 2)),
+        _multihot((0, 1), (2, 3)),
+    )
+    run.main(_probe_argv(tmp_path, "--is_training", "True"))
+    checkpoint = next((tmp_path / "checkpoints").glob("*/checkpoint.pth"))
+    capsys.readouterr()
+
+    metrics = run.main(
+        _probe_argv(
+            tmp_path, "--is_training", "False", "--description", "other",
+            "--pretrained_model", str(checkpoint),
+        )
+    )[0]
+
+    assert metrics.primary_metric_name == "AP@2"
+    out = capsys.readouterr().out
+    assert "num_class=4, num_tabs=3" in out
+    assert "num_class=4, num_tabs=2" in out
+
+
+@pytest.mark.usefixtures("probe_model")
+def test_evaluation_rejects_data_with_more_classes_than_recorded(tmp_path: Path) -> None:
+    """待评数据的类别超出本工作区训练记录时明确报错。"""
+    dataset_dir = tmp_path / "data" / "ds"
+    _write_splits(dataset_dir, np.array([0, 1, 1, 0]), np.array([0, 1]))
+    run.main(_probe_argv(tmp_path, "--is_training", "True"))
+    # 训练之后把 TEST 换成多出类别 2 的数据
+    write_h5_split(
+        dataset_dir / "TEST.h5", np.zeros((2, 16, 1)), np.array([0, 2]), last_indexs=np.full(2, 15)
+    )
+
+    with pytest.raises(ValueError, match="类别"):
+        run.main(_probe_argv(tmp_path, "--is_training", "False"))
+
+
+@pytest.mark.usefixtures("probe_model")
+@pytest.mark.parametrize(
+    ("switch", "mentions_rename"), [("False", False), ("True", True)], ids=["plain", "suffixed"]
+)
+def test_resume_without_weights_warns_and_trains_from_scratch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], switch: str, mentions_rename: bool
+) -> None:
+    """续训找不到权重时指明目录并告警，照常从头训练。"""
+    _write_splits(tmp_path / "data" / "ds", np.array([0, 1, 1, 0]), np.array([0, 1]))
+
+    run.main(
+        _probe_argv(
+            tmp_path, "--is_training", "True", "--use_pretrained", "True", "--prefix_sampling", switch
+        )
+    )
+
+    out = capsys.readouterr().out
+    directory = next((tmp_path / "checkpoints").iterdir())
+    warning = next(line for line in out.splitlines() if "[Warning]" in line)
+    assert str(directory) in warning
+    assert ("改名" in warning) is mentions_rename
+    assert (directory / "checkpoint.pth").is_file()
