@@ -247,6 +247,13 @@ def build_workspace(
         if extra_tags is None
         else extra_tags
     )
+    # 训练期前缀开关偏离默认值时单独成目录，避免覆盖另一种配方的权重；默认配置的目录名不变
+    parser = build_parser()
+    switch_tags = [
+        f"{name}={getattr(args, name)}"
+        for name in ("train_time_prefix", "prefix_sampling")
+        if getattr(args, name) != parser.get_default(name)
+    ]
     return RunWorkspace.from_params(
         paths,
         model=args.model,
@@ -256,7 +263,7 @@ def build_workspace(
         itr=args.itr,
         itr_idx=itr_idx,
         label_smoothing=args.label_smoothing,
-        extra_tags=resolved_tags,
+        extra_tags=[*resolved_tags, *switch_tags],
     )
 
 

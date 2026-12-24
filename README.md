@@ -131,10 +131,16 @@ python -m run_configs.countmamba --is_training False -- --test_time_percent 50
 
 ## 产物在哪里
 
-实验目录名由模型、`dataset_id`、`--description`、`--model_arg`、标签平滑、权重衰减和迭代序号组成。
-评估时这些参数要与训练时一致，才能找到同一份权重（用启动器训练的，用同一启动器评估最省事）。
-学习率、优化器、批大小、`--train_time_prefix`、`--prefix_sampling` **不在**目录名里：只改这些参数
-重新训练会覆盖原结果，请换一个 `--description`。
+实验目录名由模型、`dataset_id`、`--description`、`--model_arg`、标签平滑、权重衰减和迭代序号组成；
+`--train_time_prefix`、`--prefix_sampling` 偏离 `run.py` 默认值（均为 `False`）时再追加
+`_train_time_prefix=True` / `_prefix_sampling=True`。
+评估时这些参数要与训练时一致，才能找到同一份权重（用启动器训练的，用同一启动器评估最省事；
+训练时经 `--` 覆盖过开关的，评估时要带上同样的覆盖）。
+学习率、优化器、批大小**不在**目录名里：只改这些参数重新训练会覆盖原结果，请换一个 `--description`。
+
+两个 CountMamba 系启动器默认开启时间前缀，目录名因此带 `_train_time_prefix=True`。此前版本训练的
+权重在不带后缀的旧目录里：评估时追加 `-- --train_time_prefix False` 读取旧目录（评估不受该开关
+影响），或把旧目录改名。
 
 | 文件 | 内容 |
 | --- | --- |

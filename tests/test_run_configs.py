@@ -26,6 +26,7 @@ from run_configs.launcher import (
     ModelLaunchSpec,
     run_model_launcher,
 )
+from util.paths import resolve_project_paths
 
 
 def test_df_launcher_emits_valid_run_cli_args_via_runner_seam() -> None:
@@ -406,3 +407,67 @@ def test_early_baseline_launchers_emit_valid_run_cli_args(
     assert parsed.optimizer == expected_opt
     assert parsed.learning_rate == pytest.approx(expected_lr)
     assert parsed.batch_size == expected_bs
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_tags"),
+    [
+        ([], ""),
+        (["--learning_rate", "0.5", "--optimizer", "AdamW", "--batch_size", "3"], ""),
+        (["--train_time_prefix", "False", "--prefix_sampling", "False"], ""),
+        (["--train_time_prefix", "True"], "_train_time_prefix=True"),
+        (["--prefix_sampling", "True"], "_prefix_sampling=True"),
+    ],
+)
+def test_workspace_name_marks_only_non_default_prefix_switches(
+    tmp_path: Path, overrides: list[str], expected_tags: str
+) -> None:
+    """前缀开关偏离 `run.py` 默认值时实验目录追加后缀，其余超参不影响目录名。"""
+    args = run.build_parser().parse_args(
+        ["--model", "DF", "--dataset_id", "ds", "--is_training", "True", *overrides]
+    )
+
+    workspace = run.build_workspace(args, resolve_project_paths(checkpoint_root=tmp_path), itr_idx=0)
+
+    assert workspace.setting == f"DF_ds_baseline{expected_tags}_ls0.0_wd0.0_it1_0"
+
+
+def test_countmamba_launcher_evaluation_reads_the_directory_it_trained_into(tmp_path: Path) -> None:
+    """启动器的训练与纯评估命令落在同一实验目录。"""
+    settings: list[str] = []
+
+    def record(cmd: list[str], _cwd: Path) -> None:
+        args = run.build_parser().parse_args(cmd[2:])
+        paths = resolve_project_paths(checkpoint_root=tmp_path)
+        settings.append(run.build_workspace(args, paths, itr_idx=0).setting)
+
+    for is_training in ("True", "False"):
+        countmamba_launcher.main(["--datasets", "ds", "--is_training", is_training], runner=record)
+
+    assert settings[0] == settings[1]
+    assert "_train_time_prefix=True_" in settings[0]
+
+
+def test_multistage_chaining_follows_a_non_default_prefix_switch(tmp_path: Path) -> None:
+    """后一阶段串联到前一阶段带开关后缀的实验目录。"""
+    spec = ModelLaunchSpec(
+        name="Chain",
+        base_args={"model": "DF"},
+        suites={"demo": ("ds",)},
+        default_suite="demo",
+        default_description="chain",
+        stages=(
+            LaunchStageSpec(name="pretrain", args={"train_time_prefix": "True"}),
+            LaunchStageSpec(name="finetune", chain_from_previous=True),
+        ),
+    )
+    commands: list[list[str]] = []
+
+    run_model_launcher(
+        spec, ["--checkpoint_root", str(tmp_path)], runner=lambda cmd, _cwd: commands.append(cmd)
+    )
+
+    stage2 = run.build_parser().parse_args(commands[1][2:])
+    assert stage2.pretrained_model == str(
+        tmp_path / "DF_ds_chain_pretrain_train_time_prefix=True_ls0.0_wd0.0_it1_0" / "checkpoint.pth"
+    )
